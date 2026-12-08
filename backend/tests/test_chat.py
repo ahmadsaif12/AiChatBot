@@ -462,6 +462,60 @@ def test_chat_top_n_hint_is_forwarded() -> None:
     assert fake.sales_calls[0]["year"] == 2025
 
 
+def test_nepali_month_hints_detect_aliases_and_typos() -> None:
+    from app.services.chat import _nepali_month_hints
+
+    # The exact canonical spelling already worked.
+    assert _nepali_month_hints("show me total sales of Shrawan") == (["Shrawan"], None)
+    # Common misspelling / transliterations must reach the MCP server,
+    # whose Month_Name resolution handles them.
+    assert _nepali_month_hints("show me total sales of shrawn") == (["Shrawan"], None)
+    assert _nepali_month_hints("sales in Saun") == (["Shrawan"], None)
+    assert _nepali_month_hints("sales in shravan 2082") == (["Shrawan"], 2082)
+    assert _nepali_month_hints("total sales of Bhadra") == (["Bhadra"], None)
+    # Unrelated English words are not months.
+    assert _nepali_month_hints("total sales in march") == ([], None)
+    assert _nepali_month_hints("show monthly sales") == ([], None)
+
+
+def test_chat_month_name_in_search_is_period_not_entity() -> None:
+    # Reproduces the local Ollama (qwen2.5:7b) intent shape: it files the
+    # month under "search" and picks the query tool. Forwarding that
+    # search makes the MCP tool return zero rows ("No data available")
+    # even though the month has sales; a stronger model leaves search
+    # null. The backend must treat the month as a period filter instead.
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"query_sales_transactions","date_from":null,'
+        '"date_to":"2026-12-08","top_n":5,"search":"Bhadra",'
+        '"focus":"total sales of Bhadra"}',
+        "Total sales of Bhadra are NPR 240.",
+        fake,
+    )
+
+    result = asyncio.run(service.answer("total sales of Bhadra", source="sales"))
+
+    assert result.tool_used == "get_sales_summary"
+    assert fake.sales_calls and all("query" not in call for call in fake.sales_calls)
+    assert fake.sales_calls[0]["nepali_month"] == "Bhadra"
+    assert "search" not in fake.sales_calls[0]
+
+
+def test_chat_shrawn_typo_reaches_mcp_as_shrawan() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"get_sales_summary","date_from":null,"date_to":null,'
+        '"top_n":5,"focus":"total sales of Shrawan"}',
+        "Total sales of Shrawan are NPR 240.",
+        fake,
+    )
+
+    result = asyncio.run(service.answer("show me total sales of shrawn", source="sales"))
+
+    assert result.tool_used == "get_sales_summary"
+    assert fake.sales_calls[0]["nepali_month"] == "Shrawan"
+
+
 def test_multi_question_messages_are_split() -> None:
     from app.services.chat import _split_questions
 

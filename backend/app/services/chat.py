@@ -300,20 +300,62 @@ _NEPALI_MONTH_NAMES = (
 )
 
 
+# Common English transliterations of the Nepali month names, including
+# frequent misspellings ("shrawn"). Mirrors the MCP server's alias map;
+# the server canonicalizes again, so this layer only needs to *detect*
+# the month in free text — a small local model cannot be trusted to put
+# it in the right intent field (see the search guard in ``answer``).
+_NEPALI_MONTH_ALIASES = {
+    "baisakh": "Baisakh", "baishakh": "Baisakh", "baisak": "Baisakh", "baishak": "Baisakh",
+    "jestha": "Jestha", "jetha": "Jestha", "jesth": "Jestha",
+    "ashadh": "Ashadh", "asadh": "Ashadh", "ashad": "Ashadh", "asar": "Ashadh",
+    "shrawan": "Shrawan", "shravan": "Shrawan", "shrawn": "Shrawan",
+    "sawan": "Shrawan", "saun": "Shrawan",
+    "bhadra": "Bhadra", "bhadau": "Bhadra", "bhada": "Bhadra",
+    "ashwin": "Ashwin", "aswin": "Ashwin", "asoj": "Ashwin",
+    "kartik": "Kartik", "kattik": "Kartik",
+    "mangsir": "Mangsir", "mansir": "Mangsir", "marga": "Mangsir",
+    "poush": "Poush", "pous": "Poush", "pus": "Poush",
+    "magh": "Magh",
+    "falgun": "Falgun", "fagun": "Falgun", "phalgun": "Falgun",
+    "chaitra": "Chaitra", "chait": "Chaitra",
+}
+
+
+def _canonical_nepali_month(word: str) -> str | None:
+    """Canonical Nepali month for one token, or None (alias / typo stem)."""
+    key = re.sub(r"[^a-z]", "", word.lower())
+    if not key:
+        return None
+    if key in _NEPALI_MONTH_ALIASES:
+        return _NEPALI_MONTH_ALIASES[key]
+    if len(key) < 4:
+        return None
+    stem = key[:4]
+    matches = {month for alias, month in _NEPALI_MONTH_ALIASES.items() if alias[:4] == stem}
+    return matches.pop() if len(matches) == 1 else None
+
+
 def _nepali_month_hints(question: str) -> tuple[list[str], int | None]:
     """Nepali month names in question order plus an explicit year.
 
     Month_Name filtering is resolved against the real dataset in the MCP
-    server; this only forwards what the user wrote.
+    server; this only forwards what the user wrote — including common
+    transliterations and misspellings ("shrawn", "saun", "shravan").
     """
     lowered = question.lower()
-    found = sorted(
-        (lowered.find(month.lower()), month)
-        for month in _NEPALI_MONTH_NAMES
-        if month.lower() in lowered
-    )
+    found: dict[str, int] = {}
+    for month in _NEPALI_MONTH_NAMES:
+        position = lowered.find(month.lower())
+        if position >= 0:
+            found[month] = position
+    for match in re.finditer(r"[a-z]+", lowered):
+        month = _canonical_nepali_month(match.group(0))
+        if month is not None:
+            found[month] = min(found.get(month, match.start()), match.start())
+    months = [month for month, _ in sorted(found.items(), key=lambda item: item[1])]
     year_match = re.search(r"\b(20\d{2})\b", question)
-    return [month for _, month in found], int(year_match.group(1)) if year_match else None
+    return months, int(year_match.group(1)) if year_match else None
 
 
 def _extract_date_range(question: str) -> tuple[date, date] | None:
@@ -1175,6 +1217,25 @@ class ChatService:
         if nepali_months and intent.tool == "none":
             # A Nepali month question is a sales question: never answer empty.
             intent = replace(intent, tool="get_sales_summary")
+        if nepali_months and intent.search:
+            # A small local model often files the month itself under
+            # "search" (Ollama/qwen2.5:7b returns search="Bhadra" with the
+            # query tool). The month is a *period* filter, not a
+            # product/ledger name, so forwarding it as entity search makes
+            # the MCP tool return zero rows even when the month has data
+            # (a stronger cloud model leaves search null and works).
+            # Drop it and use the summary tool the period filter belongs to.
+            if _canonical_nepali_month(intent.search) is not None:
+                intent = replace(
+                    intent,
+                    search=None,
+                    tool=(
+                        "get_sales_summary"
+                        if intent.tool == "query_sales_transactions"
+                        and not hints["wants_rows"]
+                        else intent.tool
+                    ),
+                )
         if intent.search and not intent.compare:
             # A named product/party needs the query tools, even if the model
             # picked a summary: summaries cannot answer entity questions.
