@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { login } from './api/auth'
-import { sendChatMessage } from './api/chat'
+import { sendChatMessage, type ChatProvider, type ChatUsage } from './api/chat'
 import { getBackendHealth } from './api/health'
 import { getAccountSummary, getSalesSummary } from './api/reports'
 import {
@@ -11,16 +11,26 @@ import {
   setCacheTtl,
   saveAccountingSettings,
   testAccountingConnection,
+  type ProviderStatus,
   type TestConnectionResult,
 } from './api/settings'
 import { ChatResponseRenderer } from './components/ChatResponseRenderer'
 import { FormattedText } from './components/FormattedText'
 import { SalesTrendChart } from './components/ReportCharts'
-import { formatCount, formatMoney } from './lib/format'
+import { formatCompact, formatCount, formatMoney } from './lib/format'
 
 type View = 'chat' | 'reports' | 'settings'
 type FlowStep = 'settings' | 'login' | 'company'
-type Message = { id: number; role: 'user' | 'assistant'; text: string; data?: unknown; presentation?: string }
+type Message = {
+  id: number
+  role: 'user' | 'assistant'
+  text: string
+  data?: unknown
+  presentation?: string
+  provider?: string
+  usage?: ChatUsage
+  usageByProvider?: Record<string, ChatUsage>
+}
 type StoredChat = { id: number; title: string; messages: Message[]; updatedAt: number }
 
 const LOGIN_KEY = 'data-studio-logged-in'
@@ -41,6 +51,64 @@ function loadReportSource(): ReportSource {
   const stored = localStorage.getItem(REPORT_SOURCE_KEY)
   if (stored === 'account') return 'finance' // legacy value
   return REPORT_SOURCES.some((entry) => entry.id === stored) ? (stored as ReportSource) : 'sales'
+}
+
+const PROVIDER_KEY = 'data-studio-chat-provider'
+
+type ProviderTab = { id: ChatProvider; label: string }
+
+const PROVIDER_LABELS: Record<string, string> = {
+  openrouter: 'OpenRouter',
+  ollama: 'Ollama',
+  openai: 'OpenAI',
+}
+
+function providerLabel(id: string): string {
+  return PROVIDER_LABELS[id] ?? id
+}
+
+function loadAiProvider(): ChatProvider {
+  const stored = localStorage.getItem(PROVIDER_KEY)
+  return stored === 'openrouter' || stored === 'ollama' || stored === 'openai' ? stored : 'auto'
+}
+
+/** Tabs for configured providers only; defaults shown until settings load. */
+function buildProviderTabs(providers: ProviderStatus | undefined): ProviderTab[] {
+  const tabs: ProviderTab[] = [{ id: 'auto', label: 'Auto' }]
+  if (!providers || providers.openrouter_key_set) {
+    tabs.push({ id: 'openrouter', label: 'OpenRouter' })
+  }
+  const secondConfigured =
+    !providers || providers.openai_key_set || providers.openai_model || providers.openai_base_url
+  if (secondConfigured) {
+    const base = providers?.openai_base_url ?? ''
+    const isLocal =
+      base.includes('11434') || base.includes('localhost') || base.includes('127.0.0.1')
+    tabs.push(
+      isLocal
+        ? { id: 'ollama', label: 'Ollama (Local)' }
+        : { id: 'openai', label: 'OpenAI' },
+    )
+  }
+  return tabs
+}
+
+function formatCost(value: number | null | undefined): string {
+  return value != null && value > 0 ? ` · $${value.toFixed(6)}` : ''
+}
+
+/** Per-provider entries when a reply was split across providers (Auto fallback). */
+function usageBreakdownEntries(
+  byProvider: Record<string, ChatUsage> | undefined,
+): [string, ChatUsage][] {
+  if (!byProvider) return []
+  const entries = Object.entries(byProvider).filter(([, usage]) => usage.total_tokens > 0)
+  return entries.length >= 2 ? entries : []
+}
+
+function providerTabTitle(id: ChatProvider): string {
+  if (id === 'auto') return 'Switch automatically when a provider\u2019s credits or key fail'
+  return `Use ${providerLabel(id)} only for every message`
 }
 
 function loadStoredChats(): StoredChat[] {
@@ -86,7 +154,36 @@ function App() {
   const [loggedIn, setLoggedIn] = useState(() => sessionStorage.getItem(LOGIN_KEY) === '1')
   const [flowStep, setFlowStep] = useState<FlowStep>('settings')
   const [reportSource, setReportSource] = useState<ReportSource>(loadReportSource)
+  const [aiProvider, setAiProvider] = useState<ChatProvider>(loadAiProvider)
+  const providerSettings = useQuery({
+    queryKey: ['accounting-settings'],
+    queryFn: getAccountingSettings,
+  })
+  const providerTabs = buildProviderTabs(providerSettings.data?.providers)
+  const sessionTokens = messages.reduce((sum, message) => sum + (message.usage?.total_tokens ?? 0), 0)
+  const sessionCostUsd = messages.reduce<number | null>((sum, message) => {
+    const cost = message.usage?.cost_usd
+    return cost == null ? sum : (sum ?? 0) + cost
+  }, null)
   const apiStatus = health.isSuccess ? 'Connected' : health.isError ? 'Unavailable' : 'Checking'
+
+  // If the selected provider is no longer configured, fall back to Auto.
+  useEffect(() => {
+    if (!providerSettings.data) return
+    const tabs = buildProviderTabs(providerSettings.data.providers)
+    if (aiProvider !== 'auto' && !tabs.some((tab) => tab.id === aiProvider)) {
+      setAiProvider('auto')
+    }
+  }, [providerSettings.data, aiProvider])
+
+  function changeAiProvider(next: ChatProvider) {
+    setAiProvider(next)
+    try {
+      localStorage.setItem(PROVIDER_KEY, next)
+    } catch {
+      // storage unavailable; keep the choice in memory only
+    }
+  }
   const suggestedQuestions = suggestedQuestionsBySource[reportSource]
 
   useEffect(() => {
@@ -159,11 +256,19 @@ function App() {
         .filter((message) => message.text !== 'Thinking…')
         .slice(-6)
         .map((message) => ({ role: message.role, content: message.text }))
-      const result = await sendChatMessage(text, asOfDate || undefined, history, reportSource)
+      const result = await sendChatMessage(text, asOfDate || undefined, history, reportSource, aiProvider)
       setMessages((current) =>
         current.map((message) =>
           message.id === assistantId
-            ? { ...message, text: result.answer, data: result.data ?? undefined, presentation: result.presentation }
+            ? {
+                ...message,
+                text: result.answer,
+                data: result.data ?? undefined,
+                presentation: result.presentation,
+                provider: result.provider_used ?? undefined,
+                usage: result.usage,
+                usageByProvider: result.usage_by_provider,
+              }
             : message,
         ),
       )
@@ -280,7 +385,7 @@ function App() {
         </header>
 
         {activeView === 'chat' ? (
-          <ChatView messages={messages} onSuggestion={sendMessage} prompt={prompt} onPromptChange={setPrompt} onSubmit={onSubmit} onKeyDown={onPromptKeyDown} isSending={isSending} suggestions={suggestedQuestions} />
+          <ChatView messages={messages} onSuggestion={sendMessage} prompt={prompt} onPromptChange={setPrompt} onSubmit={onSubmit} onKeyDown={onPromptKeyDown} isSending={isSending} suggestions={suggestedQuestions} aiProvider={aiProvider} providerTabs={providerTabs} onAiProviderChange={changeAiProvider} sessionTokens={sessionTokens} sessionCostUsd={sessionCostUsd} />
         ) : activeView === 'settings' ? (
           <SettingsView
             onSourceChange={setReportSource}
@@ -309,6 +414,7 @@ function NavItem({ icon, label, active, onClick }: { icon: string; label: string
 
 function ChatView({
   messages, onSuggestion, prompt, onPromptChange, onSubmit, onKeyDown, isSending, suggestions,
+  aiProvider, providerTabs, onAiProviderChange, sessionTokens, sessionCostUsd,
 }: {
   messages: Message[]
   onSuggestion: (question: string) => void
@@ -318,6 +424,11 @@ function ChatView({
   onKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void
   isSending: boolean
   suggestions: string[]
+  aiProvider: ChatProvider
+  providerTabs: ProviderTab[]
+  onAiProviderChange: (provider: ChatProvider) => void
+  sessionTokens: number
+  sessionCostUsd: number | null
 }) {
   return (
     <div className="chat-layout">
@@ -340,6 +451,11 @@ function ChatView({
                 <div>
                   <p className="message-author">
                     {message.role === 'user' ? 'You' : 'Reporting assistant'}
+                    {message.role === 'assistant' && message.provider && (
+                      <span className={['message-provider', `message-provider-${message.provider}`].join(' ')}>
+                        {providerLabel(message.provider)}
+                      </span>
+                    )}
                     <span className="message-time">{new Date(message.id).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                   </p>
                   {message.text === 'Thinking…' ? (
@@ -350,6 +466,23 @@ function ChatView({
                     <>
                       <FormattedText text={message.text} />
                       <ChatResponseRenderer data={message.data} presentation={message.presentation} />
+                      {message.usage && message.usage.total_tokens > 0 && (
+                        <div className="message-usage" aria-label="Token usage">
+                          <span className="usage-chip usage-total">
+                            <strong>{formatCount(message.usage.total_tokens)}</strong> tokens
+                          </span>
+                          <span className="usage-chip">↑ prompt {formatCount(message.usage.prompt_tokens)}</span>
+                          <span className="usage-chip">↓ completion {formatCount(message.usage.completion_tokens)}</span>
+                          {message.usage.cost_usd != null && message.usage.cost_usd > 0 && (
+                            <span className="usage-chip usage-cost">${message.usage.cost_usd.toFixed(6)}</span>
+                          )}
+                          {usageBreakdownEntries(message.usageByProvider).map(([name, usage]) => (
+                            <span key={name} className={`usage-chip usage-by-provider usage-provider-${name}`}>
+                              {providerLabel(name)} {formatCount(usage.total_tokens)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </>
                   )}
                 </div>
@@ -369,11 +502,43 @@ function ChatView({
       )}
 
       <form className="composer-wrap" onSubmit={onSubmit}>
+        <div className="provider-bar">
+          <span className="provider-switch-label">AI Provider</span>
+          <div className="provider-tabs" role="tablist" aria-label="AI provider">
+            {providerTabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={aiProvider === tab.id}
+                title={providerTabTitle(tab.id)}
+                className={['provider-tab', `provider-tab-${tab.id}`, aiProvider === tab.id ? 'active' : ''].join(' ')}
+                disabled={isSending}
+                onClick={() => onAiProviderChange(tab.id)}
+              >
+                <span className="provider-dot" aria-hidden="true" />
+                {tab.label}
+              </button>
+            ))}
+          </div>
+          {sessionTokens > 0 && (
+            <span
+              className="token-total"
+              title={`Session tokens used: ${formatCount(sessionTokens)}${formatCost(sessionCostUsd)}`}
+            >
+              <span className="token-total-label">Session tokens</span>
+              <strong>{formatCompact(sessionTokens)}</strong>
+              {sessionCostUsd != null && sessionCostUsd > 0 && (
+                <span className="token-total-cost">${sessionCostUsd.toFixed(6)}</span>
+              )}
+            </span>
+          )}
+        </div>
         <div className="composer">
           <textarea value={prompt} onChange={(event) => onPromptChange(event.target.value)} onKeyDown={onKeyDown} placeholder="Ask about balances, statements, trends, or comparisons…" aria-label="Ask a reporting question" rows={1} />
           <button className="send-button" type="submit" aria-label="Send message" disabled={isSending}>{isSending ? '…' : '↑'}</button>
         </div>
-        <p>Enter to send <span>•</span> Shift + Enter for a new line <span>•</span> Ask in English, Nepali or Hinglish — kuch bhi puche</p>
+        <p>Enter to send <span>•</span> Shift + Enter for a new line <span>•</span> Auto switches provider automatically if credits finish <span>•</span> Ask in English, Nepali or Hinglish — kuch bhi puche</p>
       </form>
     </div>
   )

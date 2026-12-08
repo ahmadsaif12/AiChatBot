@@ -1,4 +1,6 @@
 import {
+  Area,
+  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
@@ -35,7 +37,13 @@ function shortMonth(value: string): string {
   return value.length >= 7 ? value.slice(2) : value
 }
 
-export function SalesTrendChart({ monthly }: { monthly: MonthlyPoint[] }) {
+export function SalesTrendChart({
+  monthly,
+  formatLabel = shortMonth,
+}: {
+  monthly: MonthlyPoint[]
+  formatLabel?: (value: string) => string
+}) {
   return (
     <div className="chart-box" role="img" aria-label="Monthly sales bar chart">
       <ResponsiveContainer width="100%" height={260}>
@@ -43,7 +51,7 @@ export function SalesTrendChart({ monthly }: { monthly: MonthlyPoint[] }) {
           <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
           <XAxis
             dataKey="month"
-            tickFormatter={shortMonth}
+            tickFormatter={formatLabel}
             tick={axisTick}
             axisLine={{ stroke: 'var(--border)' }}
             tickLine={false}
@@ -67,7 +75,98 @@ export function SalesTrendChart({ monthly }: { monthly: MonthlyPoint[] }) {
   )
 }
 
-export function SalesLineChart({ monthly }: { monthly: MonthlyPoint[] }) {
+export function SalesAreaChart({
+  monthly,
+  formatLabel = shortMonth,
+}: {
+  monthly: MonthlyPoint[]
+  formatLabel?: (value: string) => string
+}) {
+  return (
+    <div className="chart-box" role="img" aria-label="Monthly sales area chart">
+      <ResponsiveContainer width="100%" height={260}>
+        <AreaChart data={monthly} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+          <defs>
+            <linearGradient id="salesAreaFill" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--accent)" stopOpacity={0.5} />
+              <stop offset="100%" stopColor="var(--accent)" stopOpacity={0.05} />
+            </linearGradient>
+          </defs>
+          <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
+          <XAxis
+            dataKey="month"
+            tickFormatter={formatLabel}
+            tick={axisTick}
+            axisLine={{ stroke: 'var(--border)' }}
+            tickLine={false}
+          />
+          <YAxis
+            tickFormatter={(value: number) => formatCompact(value)}
+            tick={axisTick}
+            axisLine={false}
+            tickLine={false}
+            width={48}
+          />
+          <Tooltip
+            contentStyle={tooltipStyle}
+            formatter={(value) => [formatMoney(Number(value)), 'Sales']}
+          />
+          <Area
+            type="monotone"
+            dataKey="value"
+            name="Sales"
+            stroke="var(--accent)"
+            strokeWidth={2}
+            fill="url(#salesAreaFill)"
+          />
+        </AreaChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}
+
+export function DailySalesChart({ daily }: { daily: MonthlyPoint[] }) {
+  return (
+    <div className="chart-box" role="img" aria-label="Daily sales bar chart">
+      <ResponsiveContainer width="100%" height={260}>
+        <BarChart data={daily} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
+          <XAxis
+            dataKey="month"
+            tickFormatter={(value: string) => value.slice(5)}
+            tick={axisTick}
+            axisLine={{ stroke: 'var(--border)' }}
+            tickLine={false}
+            interval="preserveStartEnd"
+            minTickGap={18}
+          />
+          <YAxis
+            tickFormatter={(value: number) => formatCompact(value)}
+            tick={axisTick}
+            axisLine={false}
+            tickLine={false}
+            width={48}
+          />
+          <Tooltip
+            contentStyle={tooltipStyle}
+            cursor={{ fill: 'var(--surface-raised)' }}
+            formatter={(value) => [formatMoney(Number(value)), 'Sales']}
+            labelFormatter={(label) => `Date: ${label}`}
+          />
+          <Bar dataKey="value" name="Sales" radius={[3, 3, 0, 0]} fill="var(--accent)" maxBarSize={18} />
+        </BarChart>
+      </ResponsiveContainer>
+    </div>
+  )
+}
+
+export function SalesLineChart({
+  monthly,
+  formatLabel = shortMonth,
+}: {
+  monthly: MonthlyPoint[]
+  formatLabel?: (value: string) => string
+}) {
   return (
     <div className="chart-box" role="img" aria-label="Monthly sales line chart">
       <ResponsiveContainer width="100%" height={260}>
@@ -75,7 +174,7 @@ export function SalesLineChart({ monthly }: { monthly: MonthlyPoint[] }) {
           <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
           <XAxis
             dataKey="month"
-            tickFormatter={shortMonth}
+            tickFormatter={formatLabel}
             tick={axisTick}
             axisLine={{ stroke: 'var(--border)' }}
             tickLine={false}

@@ -36,6 +36,15 @@ class ChatRequest(BaseModel):
     as_of_date: date | None = None
     history: list[ChatHistoryMessage] = Field(default_factory=list, max_length=20)
     source: Literal["finance", "sales", "purchase", "inventory", "tax"] | None = None
+    # UI provider tab: "auto" (chain with fallback) or one specific provider.
+    provider: Literal["auto", "openrouter", "ollama", "openai"] | None = None
+
+
+class ChatUsageResponse(BaseModel):
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cost_usd: float | None = None
 
 
 class ChatResponse(BaseModel):
@@ -43,6 +52,18 @@ class ChatResponse(BaseModel):
     tool_used: str | None
     data: dict | None = None
     presentation: str = "text"
+    provider_used: str | None = None
+    usage: ChatUsageResponse = ChatUsageResponse()
+    usage_by_provider: dict[str, ChatUsageResponse] = {}
+
+
+def _usage_response(usage) -> ChatUsageResponse:
+    return ChatUsageResponse(
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        total_tokens=usage.total_tokens,
+        cost_usd=usage.cost_usd,
+    )
 
 
 @router.post(
@@ -64,6 +85,7 @@ async def chat(
             as_of_date=payload.as_of_date,
             history=[ChatTurn(role=item.role, content=item.content) for item in payload.history],
             source=payload.source,
+            provider=payload.provider,
         )
     except ChatNotConfiguredError as exc:
         raise HTTPException(status_code=503, detail="AI chat provider is not configured") from exc
@@ -74,4 +96,9 @@ async def chat(
         tool_used=result.tool_used,
         data=result.data,
         presentation=result.presentation,
+        provider_used=result.provider_used,
+        usage=_usage_response(result.usage),
+        usage_by_provider={
+            name: _usage_response(item) for name, item in result.usage_by_provider.items()
+        },
     )

@@ -8,6 +8,7 @@ are calculated inside the MCP server from the company accounting data.
 """
 
 import json
+import time
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from typing import Any
@@ -44,6 +45,14 @@ class SalesBreakdownEntry(BaseModel):
     description: str
     value: float
     qty: float
+    share_percent: float = 0.0
+
+
+class DailySalesTotal(BaseModel):
+    date: str
+    value: float
+    qty: float
+    rows: int
 
 
 class SalesSummaryResponse(BaseModel):
@@ -64,6 +73,34 @@ class SalesSummaryResponse(BaseModel):
     monthly: list[MonthlySalesTotal]
     top_products: list[SalesBreakdownEntry]
     top_groups: list[SalesBreakdownEntry]
+    daily: list[DailySalesTotal] = []
+    distinct_days: int = 0
+    average_daily_value: float = 0.0
+    highest_day: DailySalesTotal | None = None
+    lowest_day: DailySalesTotal | None = None
+    product_count: int = 0
+    group_count: int = 0
+    products: list[SalesBreakdownEntry] = []
+    groups: list[SalesBreakdownEntry] = []
+    nepali_month: str | None = None
+    nepali_month_to: str | None = None
+    nepali_year: int | None = None
+    effective_date_from: date | None = None
+    effective_date_to: date | None = None
+    not_found: bool = False
+    nepali_monthly: list[dict[str, Any]] = []
+    nepali_monthly_ranking: list[dict[str, Any]] = []
+    months_available: int = 0
+    average_daily_qty: float = 0.0
+    highest_nepali_month: dict[str, Any] | None = None
+    lowest_nepali_month: dict[str, Any] | None = None
+    nepali_yearly_totals: list[dict[str, Any]] = []
+    first_15_days: dict[str, Any] | None = None
+    remaining_days: dict[str, Any] | None = None
+    unknown_nepali_day_rows: int = 0
+    top_days: list[DailySalesTotal] = []
+    consistency: dict[str, Any] | None = None
+    bottom_days: list[DailySalesTotal] = []
 
 
 class TypeTotal(BaseModel):
@@ -119,6 +156,7 @@ class MCPReportClient:
         self._timeout_seconds = timeout_seconds
 
     async def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        started = time.perf_counter()
         try:
             async with streamablehttp_client(
                 self._server_url,
@@ -140,6 +178,14 @@ class MCPReportClient:
                 raise ReportingUnavailableError("reporting service returned invalid data") from exc
         if not isinstance(payload, dict):
             raise ReportingUnavailableError("reporting service returned invalid data")
+        log.info(
+            "mcp_tool_call",
+            tool=name,
+            elapsed_ms=round((time.perf_counter() - started) * 1000, 1),
+            cached=payload.get("cached"),
+            error_code=payload.get("error_code"),
+            row_count=payload.get("row_count"),
+        )
         return payload
 
     @staticmethod
@@ -151,7 +197,12 @@ class MCPReportClient:
         return payload
 
     async def _summary(
-        self, tool_name: str, date_from: date | None, date_to: date | None, top_n: int
+        self,
+        tool_name: str,
+        date_from: date | None,
+        date_to: date | None,
+        top_n: int,
+        **extra: Any,
     ) -> dict[str, Any]:
         payload = await self._call_tool(
             tool_name,
@@ -159,6 +210,7 @@ class MCPReportClient:
                 "date_from": date_from.isoformat() if date_from else None,
                 "date_to": date_to.isoformat() if date_to else None,
                 "top_n": top_n,
+                **extra,
             },
         )
         return self._check_error(payload)
@@ -171,6 +223,11 @@ class MCPReportClient:
         search: str | None = None,
         top_n: int = 5,
         limit: int = 20,
+        nepali_month: str | None = None,
+        nepali_month_to: str | None = None,
+        year: int | None = None,
+        min_daily_value: float | None = None,
+        max_daily_value: float | None = None,
     ) -> dict[str, Any]:
         payload = await self._call_tool(
             "query_sales_transactions",
@@ -180,6 +237,11 @@ class MCPReportClient:
                 "search": search,
                 "top_n": top_n,
                 "limit": limit,
+                "nepali_month": nepali_month,
+                "nepali_month_to": nepali_month_to,
+                "year": year,
+                "min_daily_value": min_daily_value,
+                "max_daily_value": max_daily_value,
             },
         )
         return self._check_error(payload)
@@ -212,9 +274,24 @@ class MCPReportClient:
         return self._check_error(payload)
 
     async def sales_summary(
-        self, *, date_from: date | None = None, date_to: date | None = None, top_n: int = 5
+        self,
+        *,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        top_n: int = 5,
+        nepali_month: str | None = None,
+        nepali_month_to: str | None = None,
+        year: int | None = None,
     ) -> SalesSummaryResponse:
-        payload = await self._summary("get_sales_summary", date_from, date_to, top_n)
+        payload = await self._summary(
+            "get_sales_summary",
+            date_from,
+            date_to,
+            top_n,
+            nepali_month=nepali_month,
+            nepali_month_to=nepali_month_to,
+            year=year,
+        )
         try:
             return SalesSummaryResponse.model_validate(payload)
         except ValidationError as exc:
@@ -243,6 +320,25 @@ class MCPReportClient:
                 "date_from": date_from.isoformat() if date_from else None,
                 "date_to": date_to.isoformat() if date_to else None,
                 "account_group": account_group,
+                "limit": limit,
+            },
+        )
+        return self._check_error(payload)
+
+    async def general_ledger(
+        self,
+        *,
+        ledger: str,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        payload = await self._call_tool(
+            "get_general_ledger",
+            {
+                "ledger": ledger,
+                "date_from": date_from.isoformat() if date_from else None,
+                "date_to": date_to.isoformat() if date_to else None,
                 "limit": limit,
             },
         )
@@ -292,6 +388,9 @@ class RoutingReportClient:
 
     async def trial_balance(self, **kwargs: Any) -> dict[str, Any]:
         return await self._finance.trial_balance(**kwargs)
+
+    async def general_ledger(self, **kwargs: Any) -> dict[str, Any]:
+        return await self._finance.general_ledger(**kwargs)
 
 
 @lru_cache

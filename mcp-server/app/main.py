@@ -23,6 +23,7 @@ from app.accounting import (
     normalize_domain,
     validate_database,
 )
+from app.nepali_calendar import NepaliDateError, ad_to_bs, bs_to_ad
 
 DOMAIN = os.getenv("MCP_DOMAIN", "").strip().lower()
 
@@ -68,7 +69,14 @@ def _validate_params(
 
 
 async def _run_summary(
-    summary_method: str, date_from: str | None, date_to: str | None, top_n: int
+    summary_method: str,
+    date_from: str | None,
+    date_to: str | None,
+    top_n: int,
+    *,
+    nepali_month: str | None = None,
+    nepali_month_to: str | None = None,
+    year: int | None = None,
 ) -> dict[str, Any]:
     if error := _validate_params(date_from, date_to, top_n):
         return error
@@ -79,6 +87,9 @@ async def _run_summary(
                 date_from=datetime.strptime(date_from, "%Y-%m-%d").date() if date_from else None,
                 date_to=datetime.strptime(date_to, "%Y-%m-%d").date() if date_to else None,
                 top_n=top_n,
+                nepali_month=nepali_month,
+                nepali_month_to=nepali_month_to,
+                year=year,
             )
         else:
             result = await service.account_summary(
@@ -104,14 +115,29 @@ async def get_sales_summary(
     date_from: str | None = None,
     date_to: str | None = None,
     top_n: int = 5,
+    nepali_month: str | None = None,
+    nepali_month_to: str | None = None,
+    year: int | None = None,
 ) -> dict[str, Any]:
-    """Get validated sales-register totals for a date range.
+    """Get validated sales-register totals for a period.
 
-    Returns total value/qty, a monthly series, and top products/groups as
-    calculated from the company sales register. Dates are ``YYYY-MM-DD``;
-    omit them for all available data.
+    Returns total value/qty, distinct sales days, average daily sales,
+    highest/lowest sales day, a daily series, a monthly series, and the full
+    product/group breakdowns from the company sales register. Dates are
+    ``YYYY-MM-DD``. For a Nepali month pass its Month_Name (e.g. "Shrawan")
+    plus ``year``: the API's Month_Name is authoritative and the real AD span
+    is resolved from the data - "Shrawan" is NOT "July". Use
+    ``nepali_month_to`` for a range (e.g. Shrawan to Poush).
     """
-    return await _run_summary("sales", date_from, date_to, top_n)
+    return await _run_summary(
+        "sales",
+        date_from,
+        date_to,
+        top_n,
+        nepali_month=nepali_month,
+        nepali_month_to=nepali_month_to,
+        year=year,
+    )
 
 
 
@@ -145,12 +171,21 @@ async def query_sales_transactions(
     search: str | None = None,
     top_n: int = 5,
     limit: int = 20,
+    nepali_month: str | None = None,
+    nepali_month_to: str | None = None,
+    year: int | None = None,
+    min_daily_value: float | None = None,
+    max_daily_value: float | None = None,
 ) -> dict[str, Any]:
-    """Query sales-register rows by date range and product/group text search.
+    """Query sales-register rows by period and product/group text search.
 
-    Aggregates the matching rows (totals, monthly, top products/groups) and
-    returns up to ``limit`` most recent matching sample rows. Use for
-    specific-product or specific-period questions the summary cannot answer.
+    Aggregates the complete matching set (totals, daily, monthly, full
+    product/group lists) and returns up to ``limit`` most recent sample rows.
+    Pass ``nepali_month`` (Month_Name, e.g. "Shrawan") with ``year`` for
+    Nepali months; ``nepali_month_to`` for a month range. ``min_daily_value``
+    drops aggregated days whose revenue is below the threshold. Use for
+    specific-product, specific-month or daily questions the summary cannot
+    answer.
     """
     if error := _validate_params(date_from, date_to, top_n):
         return error
@@ -160,7 +195,16 @@ async def query_sales_transactions(
     start, end = _tool_dates(date_from, date_to)
     try:
         return await service.sales_query(
-            date_from=start, date_to=end, search=search, top_n=top_n, limit=limit
+            date_from=start,
+            date_to=end,
+            search=search,
+            top_n=top_n,
+            limit=limit,
+            nepali_month=nepali_month,
+            nepali_month_to=nepali_month_to,
+            year=year,
+            min_daily_value=min_daily_value,
+            max_daily_value=max_daily_value,
         )
     except AccountingNotConfiguredError:
         return _error("accounting API is not configured", "not_configured")
@@ -297,7 +341,67 @@ def get_accounting_connection() -> dict[str, Any]:
     return service.connection_info()
 
 
-_FINANCE_TOOLS = (get_account_summary, query_account_transactions, get_trial_balance)
+def convert_nepali_date(
+    value: str, direction: Literal["bs_to_ad", "ad_to_bs"] = "bs_to_ad"
+) -> dict[str, Any]:
+    """Convert a date between Bikram Sambat (BS) and Gregorian (AD).
+
+    ``value`` is YYYY-MM-DD. For display and validation only: report
+    filtering uses the accounting API's own Nepali Month_Name/Vmiti fields.
+    """
+    try:
+        if direction == "bs_to_ad":
+            return {
+                "direction": direction,
+                "bs": value.strip(),
+                "ad": bs_to_ad(value).isoformat(),
+            }
+        from datetime import date as _date
+
+        ad = _date.fromisoformat(value.strip())
+        return {"direction": direction, "ad": ad.isoformat(), "bs": ad_to_bs(ad)}
+    except (NepaliDateError, ValueError) as exc:
+        return _error(str(exc), "validation")
+
+
+async def get_general_ledger(
+    ledger: str = "",
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Get a General Ledger statement.
+
+    For a named account: opening balance, every transaction in the period
+    (date, voucher, source, debit, credit, running balance), closing balance
+    and the balance side. Omit ``ledger`` for the all-accounts summary
+    (opening/period/closing per account, no running rows). Narration is not
+    provided by the accounting API and is reported as a missing field. Use
+    this for "general ledger", "ledger statement" or "khata"; never answer
+    those with the trial balance.
+    """
+    if error := _validate_params(date_from, date_to, 5):
+        return error
+    if not 1 <= limit <= 1000:
+        return _error("limit must be between 1 and 1000", "validation")
+    service: AccountingService = get_accounting_service()
+    start, end = _tool_dates(date_from, date_to)
+    try:
+        return await service.general_ledger(
+            ledger=ledger, date_from=start, date_to=end, limit=limit
+        )
+    except AccountingNotConfiguredError:
+        return _error("accounting API is not configured", "not_configured")
+    except AccountingUpstreamError:
+        return _error("accounting API unavailable or returned invalid data", "upstream")
+
+
+_FINANCE_TOOLS = (
+    get_account_summary,
+    query_account_transactions,
+    get_trial_balance,
+    get_general_ledger,
+)
 _SALES_TOOLS = (get_sales_summary, query_sales_transactions)
 
 
@@ -319,6 +423,7 @@ def register_tools() -> list[str]:
     register(test_accounting_connection)
     register(configure_accounting_connection)
     register(get_accounting_connection)
+    register(convert_nepali_date)
     for tool_domain, tools in (("finance", _FINANCE_TOOLS), ("sales", _SALES_TOOLS)):
         if _enabled(tool_domain):
             for tool in tools:

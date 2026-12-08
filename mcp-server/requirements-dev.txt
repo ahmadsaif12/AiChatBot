@@ -1,0 +1,5 @@
+# Development and test dependencies.
+# Mirror of pyproject.toml [project.optional-dependencies].dev.
+-r requirements.txt
+pytest>=8.3,<9.0
+ruff>=0.9,<1.0

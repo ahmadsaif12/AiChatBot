@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from functools import lru_cache
 from typing import Any, Protocol, TypeVar
 
 import structlog
@@ -192,8 +193,24 @@ class ReportCache:
         return result, False
 
 
+@lru_cache
+def get_redis_client() -> Redis:
+    """One shared async Redis client: its connection pool is reused process-wide.
+
+    Short socket timeouts keep the fallback path fast when Redis is down.
+    """
+    settings = get_settings()
+    return Redis.from_url(
+        settings.redis_url,
+        decode_responses=True,
+        socket_timeout=2,
+        socket_connect_timeout=2,
+        health_check_interval=30,
+        max_connections=50,
+    )
+
+
 def create_report_cache() -> ReportCache:
     """Create the process-level cache adapter from the configured Redis URL."""
     settings = get_settings()
-    client: Redis = Redis.from_url(settings.redis_url, decode_responses=True)
-    return ReportCache(client, ttl_seconds=settings.report_cache_ttl_seconds)
+    return ReportCache(get_redis_client(), ttl_seconds=settings.report_cache_ttl_seconds)

@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core.config import get_settings
+from app.services.chat_cache import get_chat_cache
 from app.services.mcp_reports import (
     MCPReportClient,
     ReportingUnavailableError,
@@ -194,6 +195,7 @@ async def save_accounting_settings(
             raise HTTPException(status_code=502, detail="Reporting service unavailable")
     # Cached figures belong to the previous company/connection.
     await create_report_cache().invalidate_all()
+    await get_chat_cache().invalidate_all()
     return _settings_response(await _connection_info(finance, sales))
 
 

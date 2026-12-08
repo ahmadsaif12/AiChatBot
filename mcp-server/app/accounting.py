@@ -22,6 +22,7 @@ import os
 import re
 import time
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -175,6 +176,11 @@ def _text(row: dict[str, Any], key: str) -> str:
     return str(value).strip() if value is not None else ""
 
 
+def _normalize_text(value: str) -> str:
+    """Case-insensitive, whitespace-collapsed form for name/code matching."""
+    return " ".join(value.lower().split())
+
+
 def _parse_sales_date(value: Any) -> date | None:
     try:
         return datetime.strptime(str(value).strip(), "%d/%m/%Y").date()
@@ -290,6 +296,14 @@ class SalesBreakdownEntry(BaseModel):
     description: str
     value: float
     qty: float
+    share_percent: float = 0.0
+
+
+class DailySalesTotal(BaseModel):
+    date: str
+    value: float
+    qty: float
+    rows: int
 
 
 class SalesSummaryResponse(BaseModel):
@@ -310,6 +324,34 @@ class SalesSummaryResponse(BaseModel):
     monthly: list[MonthlySalesTotal]
     top_products: list[SalesBreakdownEntry]
     top_groups: list[SalesBreakdownEntry]
+    daily: list[DailySalesTotal] = []
+    distinct_days: int = 0
+    average_daily_value: float = 0.0
+    highest_day: DailySalesTotal | None = None
+    lowest_day: DailySalesTotal | None = None
+    product_count: int = 0
+    group_count: int = 0
+    products: list[SalesBreakdownEntry] = []
+    groups: list[SalesBreakdownEntry] = []
+    nepali_month: str | None = None
+    nepali_month_to: str | None = None
+    nepali_year: int | None = None
+    effective_date_from: date | None = None
+    effective_date_to: date | None = None
+    not_found: bool = False
+    nepali_monthly: list[dict[str, Any]] = []
+    nepali_monthly_ranking: list[dict[str, Any]] = []
+    months_available: int = 0
+    average_daily_qty: float = 0.0
+    highest_nepali_month: dict[str, Any] | None = None
+    lowest_nepali_month: dict[str, Any] | None = None
+    nepali_yearly_totals: list[dict[str, Any]] = []
+    first_15_days: dict[str, Any] | None = None
+    remaining_days: dict[str, Any] | None = None
+    unknown_nepali_day_rows: int = 0
+    top_days: list[DailySalesTotal] = []
+    consistency: dict[str, Any] | None = None
+    bottom_days: list[DailySalesTotal] = []
 
 
 class TypeTotal(BaseModel):
@@ -367,18 +409,287 @@ def _in_range(day: date | None, date_from: date | None, date_to: date | None) ->
     return date_to is None or day <= date_to
 
 
+NEPALI_MONTH_ORDER = (
+    "Baisakh",
+    "Jestha",
+    "Ashadh",
+    "Shrawan",
+    "Bhadra",
+    "Ashwin",
+    "Kartik",
+    "Mangsir",
+    "Poush",
+    "Magh",
+    "Falgun",
+    "Chaitra",
+)
+
+# Common English transliterations, including the API's own spellings.
+_NEPALI_MONTH_ALIASES = {
+    "baisakh": "Baisakh",
+    "baishakh": "Baisakh",
+    "baisak": "Baisakh",
+    "baishak": "Baisakh",
+    "jestha": "Jestha",
+    "jetha": "Jestha",
+    "jesth": "Jestha",
+    "ashadh": "Ashadh",
+    "asadh": "Ashadh",
+    "ashad": "Ashadh",
+    "asar": "Ashadh",
+    "shrawan": "Shrawan",
+    "shravan": "Shrawan",
+    "sawan": "Shrawan",
+    "saun": "Shrawan",
+    "bhadra": "Bhadra",
+    "bhadau": "Bhadra",
+    "bhada": "Bhadra",
+    "ashwin": "Ashwin",
+    "aswin": "Ashwin",
+    "asoj": "Ashwin",
+    "kartik": "Kartik",
+    "kattik": "Kartik",
+    "mangsir": "Mangsir",
+    "mansir": "Mangsir",
+    "marga": "Mangsir",
+    "poush": "Poush",
+    "pous": "Poush",
+    "pus": "Poush",
+    "magh": "Magh",
+    "falgun": "Falgun",
+    "fagun": "Falgun",
+    "phalgun": "Falgun",
+    "chaitra": "Chaitra",
+    "chait": "Chaitra",
+}
+
+
+def canonical_nepali_month(name: str) -> str | None:
+    """Map a user-supplied Nepali month name to its canonical spelling."""
+    key = _normalize_text(name)
+    if not key:
+        return None
+    if key in _NEPALI_MONTH_ALIASES:
+        return _NEPALI_MONTH_ALIASES[key]
+    return next((month for month in NEPALI_MONTH_ORDER if month.lower() == key), None)
+
+
+def _month_key(name: str) -> str:
+    canonical = canonical_nepali_month(name)
+    return canonical.lower() if canonical else _normalize_text(name)
+
+
+def _same_month(left: str, right: str) -> bool:
+    """Spelling-tolerant Nepali month equality (e.g. Baisakh/Baishakh)."""
+    left_key = _month_key(left)
+    right_key = _month_key(right)
+    if not left_key or not right_key:
+        return False
+    if left_key == right_key:
+        return True
+    # Unknown transliteration: accept a shared 4-letter stem.
+    return (
+        len(left_key) >= 4
+        and len(right_key) >= 4
+        and left_key[:4] == right_key[:4]
+    )
+
+
+def _nepali_year(miti: str) -> int | None:
+    match = re.search(r"/(\d{4})\s*$", miti or "")
+    return int(match.group(1)) if match else None
+
+
+def _nepali_day(miti: str) -> int | None:
+    match = re.match(r"^\s*(\d{1,2})/", miti or "")
+    return int(match.group(1)) if match else None
+
+
+def resolve_nepali_month(
+    rows: list[SalesRegisterRow], month_name: str, year: int | None
+) -> dict[str, Any] | None:
+    """Resolve one ``Month_Name`` occurrence to its actual AD date span.
+
+    ``Month_Name`` from the API is authoritative. The dataset contains the
+    same Nepali month in several years, so ``year`` selects the occurrence:
+    a value >= 2000 present as a Vmiti year is treated as a Nepali year,
+    anything else as a Gregorian year matched by date overlap. The span
+    comes from the real ``Date`` values - never from a calendar guess such
+    as "Shrawan = July".
+    """
+    matching_names = {
+        row.nepali_month.strip()
+        for row in rows
+        if row.nepali_month.strip() and _same_month(month_name, row.nepali_month)
+    }
+    if not matching_names:
+        return None
+    by_year: dict[int | None, list[date]] = defaultdict(list)
+    for row in rows:
+        if row.nepali_month.strip() in matching_names and row.date:
+            by_year[_nepali_year(row.nepali_miti)].append(row.date)
+    if not by_year:
+        return None
+
+    if year is not None and year >= 2000 and year in by_year:
+        selected = year
+    elif year is not None:
+
+        def overlap(item: tuple[int | None, list[date]]) -> int:
+            _, dates = item
+            start = max(min(dates), date(year, 1, 1))
+            end = min(max(dates), date(year, 12, 31))
+            return max((end - start).days + 1, 0)
+
+        def score(item: tuple[int | None, list[date]]) -> tuple[bool, int]:
+            # Prefer the occurrence that starts in the requested year, then
+            # the one with the largest overlap (a month may span two years).
+            return (min(item[1]).year == year, overlap(item))
+
+        best = max(by_year.items(), key=score)
+        if overlap(best) == 0:
+            return None
+        selected = best[0]
+    else:
+        selected = max(by_year, key=lambda key: max(by_year[key]))
+
+    dates = by_year[selected]
+    return {
+        "month_name": min(matching_names),
+        "month_names": sorted(matching_names),
+        "canonical_month": canonical_nepali_month(month_name),
+        "nepali_year": selected,
+        "date_from": min(dates),
+        "date_to": max(dates),
+    }
+
+
+def filter_sales_rows(
+    rows: list[SalesRegisterRow],
+    *,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    nepali_month: str | None = None,
+    nepali_month_to: str | None = None,
+    year: int | None = None,
+) -> tuple[list[SalesRegisterRow], dict[str, Any]]:
+    """Apply the Gregorian range plus the authoritative Nepali Month_Name.
+
+    Returns the filtered rows and the resolved filter metadata (the real AD
+    span, Nepali year and month names) so every response can prove which
+    period it used. A month that is not present in the dataset yields no
+    rows with ``not_found`` set - never a guessed period.
+    """
+    meta: dict[str, Any] = {
+        "nepali_month": nepali_month,
+        "nepali_month_to": nepali_month_to,
+        "nepali_year": None,
+        "effective_date_from": date_from.isoformat() if date_from else None,
+        "effective_date_to": date_to.isoformat() if date_to else None,
+        "not_found": False,
+    }
+    if nepali_month is None and year is not None:
+        # Year-only Nepali ranking: keep every month occurrence whose real
+        # span overlaps the requested year (Nepali year if a Vmiti year).
+        occurrences: dict[tuple[str, int | None], list[date]] = defaultdict(list)
+        for row in rows:
+            if row.date and row.nepali_month:
+                occurrences[(row.nepali_month, _nepali_year(row.nepali_miti))].append(row.date)
+        kept = {
+            key
+            for key, dates in occurrences.items()
+            if (year >= 2000 and year == key[1]) or min(dates).year <= year <= max(dates).year
+        }
+        meta["nepali_year"] = year if year >= 2000 else sorted({key[1] for key in kept})
+        selected_rows = [
+            row
+            for row in rows
+            if (row.nepali_month, _nepali_year(row.nepali_miti)) in kept
+        ]
+        dates = [row.date for row in selected_rows if row.date]
+        if dates:
+            meta["effective_date_from"] = min(dates).isoformat()
+            meta["effective_date_to"] = max(dates).isoformat()
+        return selected_rows, meta
+
+    if not nepali_month:
+        filtered = [row for row in rows if _in_range(row.date, date_from, date_to)]
+        if filtered:
+            meta["effective_date_from"] = min(r.date for r in filtered).isoformat()
+            meta["effective_date_to"] = max(r.date for r in filtered).isoformat()
+        return filtered, meta
+
+    names = [nepali_month] + ([nepali_month_to] if nepali_month_to else [])
+    resolved = []
+    for name in names:
+        entry = resolve_nepali_month(rows, name, year)
+        if entry is None:
+            meta["not_found"] = True
+            return [], meta
+        resolved.append(entry)
+
+    start = min(entry["date_from"] for entry in resolved)
+    end = max(entry["date_to"] for entry in resolved)
+    if date_from is not None:
+        start = max(start, date_from)
+    if date_to is not None:
+        end = min(end, date_to)
+    meta["nepali_year"] = resolved[0]["nepali_year"]
+    meta["effective_date_from"] = start.isoformat()
+    meta["effective_date_to"] = end.isoformat()
+
+    single = nepali_month_to is None
+    allowed = (
+        {name.lower() for entry in resolved for name in entry["month_names"]}
+        if single
+        else None
+    )
+    filtered = [
+        row
+        for row in rows
+        if _in_range(row.date, start, end)
+        and (allowed is None or row.nepali_month.strip().lower() in allowed)
+    ]
+    return filtered, meta
+
+
 def build_sales_summary(
     rows: list[SalesRegisterRow],
     *,
     date_from: date | None = None,
     date_to: date | None = None,
     top_n: int = 5,
+    nepali_month: str | None = None,
+    nepali_month_to: str | None = None,
+    year: int | None = None,
+    share_denominator: Decimal | None = None,
+    share_denominator_by_month: Mapping[tuple[str, int | None], Decimal] | None = None,
 ) -> dict[str, Any]:
-    """Compute sales totals, monthly series, and product/group breakdowns."""
-    filtered = [r for r in rows if _in_range(r.date, date_from, date_to)]
+    """Compute sales totals and breakdowns from the complete filtered set.
+
+    Totals aggregate every matching record before any display limit is
+    applied. Daily figures group by the real transaction date, and average
+    daily sales divides by distinct sales days - not by record count.
+    ``share_denominator`` overrides the percentage-contribution base (e.g.
+    company revenue for the period when a product filter narrowed the rows).
+    """
+    filtered, meta = filter_sales_rows(
+        rows,
+        date_from=date_from,
+        date_to=date_to,
+        nepali_month=nepali_month,
+        nepali_month_to=nepali_month_to,
+        year=year,
+    )
 
     monthly: dict[str, dict[str, Any]] = defaultdict(
         lambda: {"value": Decimal(0), "qty": Decimal(0), "rows": 0}
+    )
+    nepali_monthly: dict[tuple[str, int | None], dict[str, Any]] = defaultdict(
+        lambda: {"value": Decimal(0), "qty": Decimal(0), "rows": 0, "date_min": None, "date_max": None}
+    )
+    daily: dict[date, dict[str, Any]] = defaultdict(
+        lambda: {"value": Decimal(0), "qty": Decimal(0), "rows": 0, "nepali_miti": ""}
     )
     products: dict[tuple[str, str], dict[str, Decimal]] = defaultdict(
         lambda: {"value": Decimal(0), "qty": Decimal(0)}
@@ -386,6 +697,7 @@ def build_sales_summary(
     groups: dict[tuple[str, str], dict[str, Decimal]] = defaultdict(
         lambda: {"value": Decimal(0), "qty": Decimal(0)}
     )
+    group_monthly: dict[tuple[str, str, str, int | None], Decimal] = defaultdict(Decimal)
     total_value = Decimal(0)
     total_qty = Decimal(0)
     for row in filtered:
@@ -395,33 +707,226 @@ def build_sales_summary(
         month["value"] += row.value
         month["qty"] += row.qty
         month["rows"] += 1
+        nepali = nepali_monthly[(row.nepali_month, _nepali_year(row.nepali_miti))]
+        nepali["value"] += row.value
+        nepali["qty"] += row.qty
+        nepali["rows"] += 1
+        nepali["date_min"] = (
+            row.date if nepali["date_min"] is None else min(nepali["date_min"], row.date)
+        )
+        nepali["date_max"] = (
+            row.date if nepali["date_max"] is None else max(nepali["date_max"], row.date)
+        )
+        day = daily[row.date]
+        day["value"] += row.value
+        day["qty"] += row.qty
+        day["rows"] += 1
+        if not day["nepali_miti"]:
+            day["nepali_miti"] = row.nepali_miti
         product = products[(row.product_code, row.product_description)]
         product["value"] += row.value
         product["qty"] += row.qty
         group = groups[(row.group_code, row.group_description)]
         group["value"] += row.value
         group["qty"] += row.qty
+        group_monthly[
+            (row.group_code, row.group_description, row.nepali_month, _nepali_year(row.nepali_miti))
+        ] += row.value
 
-    def breakdown(
+    daily_entries = [
+        {
+            "date": day.isoformat(),
+            "nepali_date": values["nepali_miti"],
+            "nepali_day": _nepali_day(values["nepali_miti"]),
+            "value": _money(values["value"]),
+            "qty": _money(values["qty"]),
+            "rows": values["rows"],
+        }
+        for day, values in sorted(daily.items())
+    ]
+    distinct_days = len(daily_entries)
+    average_daily = _money(total_value / distinct_days) if distinct_days else 0.0
+    average_daily_qty = _money(total_qty / distinct_days) if distinct_days else 0.0
+    highest_day = max(daily_entries, key=lambda entry: entry["value"]) if daily_entries else None
+    lowest_day = min(daily_entries, key=lambda entry: entry["value"]) if daily_entries else None
+
+    # Nepali month aggregation (Month_Name + Nepali year, never Gregorian).
+    top_group_keys = [
+        key
+        for key, _ in sorted(groups.items(), key=lambda item: item[1]["value"], reverse=True)[
+            :top_n
+        ]
+    ]
+    nepali_month_entries: list[dict[str, Any]] = []
+    for (name, entry_year), values in sorted(
+        nepali_monthly.items(), key=lambda item: item[1]["date_min"] or date.min
+    ):
+        month_total = values["value"]
+        month_share_base = (
+            (share_denominator_by_month or {}).get((name, entry_year)) or month_total
+        )
+        group_rows = []
+        for key in top_group_keys:
+            group_value = group_monthly.get((key[0], key[1], name, entry_year), Decimal(0))
+            group_rows.append(
+                {
+                    "code": key[0],
+                    "description": key[1],
+                    "value": _money(group_value),
+                    # Denominator is the company total of THIS Nepali month.
+                    "share_percent": float(
+                        (group_value / month_share_base * 100).quantize(
+                            _CENT, rounding=ROUND_HALF_UP
+                        )
+                    )
+                    if month_share_base
+                    else 0.0,
+                }
+            )
+        nepali_month_entries.append(
+            {
+                "month_name": name,
+                "nepali_year": entry_year,
+                "value": _money(values["value"]),
+                "qty": _money(values["qty"]),
+                "rows": values["rows"],
+                "share_percent": float(
+                    (values["value"] / total_value * 100).quantize(
+                        _CENT, rounding=ROUND_HALF_UP
+                    )
+                )
+                if total_value
+                else 0.0,
+                "date_from": values["date_min"].isoformat() if values["date_min"] else None,
+                "date_to": values["date_max"].isoformat() if values["date_max"] else None,
+                "top_groups": group_rows,
+            }
+        )
+    highest_nepali_month = (
+        max(nepali_month_entries, key=lambda entry: entry["value"])
+        if nepali_month_entries
+        else None
+    )
+    lowest_nepali_month = (
+        min(nepali_month_entries, key=lambda entry: entry["value"])
+        if nepali_month_entries
+        else None
+    )
+    nepali_monthly_ranking = [
+        {
+            **entry,
+            "rank": index + 1,
+            # Explicit label so no response ever repeats the year as a count.
+            "month_label": f"{entry['month_name']} {entry['nepali_year']}".strip(),
+        }
+        for index, entry in enumerate(
+            sorted(nepali_month_entries, key=lambda entry: entry["value"], reverse=True)
+        )
+    ]
+    # Ranking is done here, on the complete daily series - never by the model.
+    top_days = sorted(daily_entries, key=lambda entry: entry["value"], reverse=True)[:5]
+    bottom_days = sorted(daily_entries, key=lambda entry: entry["value"])[:5]
+    nepali_yearly: dict[int | None, dict[str, Any]] = defaultdict(
+        lambda: {"value": Decimal(0), "qty": Decimal(0), "rows": 0}
+    )
+    for (_, nepali_year_key), values in nepali_monthly.items():
+        totals = nepali_yearly[nepali_year_key]
+        totals["value"] += values["value"]
+        totals["qty"] += values["qty"]
+        totals["rows"] += values["rows"]
+    nepali_yearly_totals = [
+        {
+            "nepali_year": yearly_key,
+            "value": _money(values["value"]),
+            "qty": _money(values["qty"]),
+            "rows": values["rows"],
+        }
+        for yearly_key, values in sorted(nepali_yearly.items(), key=lambda item: item[0] or 0)
+    ]
+
+    # First 15 Nepali days vs the rest, using the Nepali day from Vmiti.
+    first_15 = {"value": Decimal(0), "qty": Decimal(0), "rows": 0}
+    remaining = {"value": Decimal(0), "qty": Decimal(0), "rows": 0}
+    unknown_nepali_day = 0
+    for row in filtered:
+        day_no = _nepali_day(row.nepali_miti)
+        if day_no is None:
+            unknown_nepali_day += 1
+            continue
+        bucket = first_15 if day_no <= 15 else remaining
+        bucket["value"] += row.value
+        bucket["qty"] += row.qty
+        bucket["rows"] += 1
+
+    share_base = share_denominator if share_denominator is not None else total_value
+
+    def all_breakdown(
         aggregated: dict[tuple[str, str], dict[str, Decimal]],
-    ) -> list[SalesBreakdownEntry]:
+    ) -> list[dict[str, Any]]:
         ordered = sorted(aggregated.items(), key=lambda item: item[1]["value"], reverse=True)
         return [
-            SalesBreakdownEntry(
-                code=code,
-                description=description,
-                value=_money(values["value"]),
-                qty=_money(values["qty"]),
-            )
-            for (code, description), values in ordered[:top_n]
+            {
+                "code": code,
+                "description": description,
+                "value": _money(values["value"]),
+                "qty": _money(values["qty"]),
+                "share_percent": float(
+                    (values["value"] / share_base * 100).quantize(
+                        _CENT, rounding=ROUND_HALF_UP
+                    )
+                )
+                if share_base
+                else 0.0,
+            }
+            for (code, description), values in ordered
         ]
+
+    product_entries = all_breakdown(products)
+    group_entries = all_breakdown(groups)
+    consistency_totals = {
+        "products_total": _money(sum((v["value"] for v in products.values()), Decimal(0))),
+        "groups_total": _money(sum((v["value"] for v in groups.values()), Decimal(0))),
+        "daily_total": _money(sum((v["value"] for v in daily.values()), Decimal(0))),
+        "nepali_monthly_total": _money(
+            sum((v["value"] for v in nepali_monthly.values()), Decimal(0))
+        ),
+        "total_value": _money(total_value),
+    }
+    consistency_totals["all_match"] = all(
+        abs(consistency_totals[key] - consistency_totals["total_value"]) < 0.01
+        for key in ("products_total", "groups_total", "daily_total", "nepali_monthly_total")
+    )
 
     return {
         "period_start": min((r.date for r in filtered), default=None),
         "period_end": max((r.date for r in filtered), default=None),
         "row_count": len(filtered),
+        "distinct_days": distinct_days,
         "total_value": _money(total_value),
         "total_qty": _money(total_qty),
+        "average_daily_value": average_daily,
+        "average_daily_qty": average_daily_qty,
+        "highest_day": highest_day,
+        "lowest_day": lowest_day,
+        "top_days": top_days,
+        "bottom_days": bottom_days,
+        "highest_nepali_month": highest_nepali_month,
+        "lowest_nepali_month": lowest_nepali_month,
+        "nepali_yearly_totals": nepali_yearly_totals,
+        "first_15_days": {
+            "label": "Nepali day 1-15",
+            "value": _money(first_15["value"]),
+            "qty": _money(first_15["qty"]),
+            "rows": first_15["rows"],
+        },
+        "remaining_days": {
+            "label": "Nepali day 16+",
+            "value": _money(remaining["value"]),
+            "qty": _money(remaining["qty"]),
+            "rows": remaining["rows"],
+        },
+        "unknown_nepali_day_rows": unknown_nepali_day,
+        "daily": daily_entries,
         "monthly": [
             MonthlySalesTotal(
                 month=month,
@@ -431,8 +936,17 @@ def build_sales_summary(
             )
             for month, values in sorted(monthly.items())
         ],
-        "top_products": breakdown(products),
-        "top_groups": breakdown(groups),
+        "product_count": len(product_entries),
+        "group_count": len(group_entries),
+        "products": product_entries[:1000],
+        "groups": group_entries[:1000],
+        "top_products": [SalesBreakdownEntry(**entry) for entry in product_entries[:top_n]],
+        "top_groups": [SalesBreakdownEntry(**entry) for entry in group_entries[:top_n]],
+        "nepali_monthly": nepali_month_entries,
+        "nepali_monthly_ranking": nepali_monthly_ranking,
+        "months_available": len(nepali_month_entries),
+        "consistency": consistency_totals,
+        **meta,
     }
 
 
@@ -566,33 +1080,91 @@ def build_sales_query(
     search: str | None = None,
     top_n: int = 5,
     limit: int = 20,
+    nepali_month: str | None = None,
+    nepali_month_to: str | None = None,
+    year: int | None = None,
+    min_daily_value: float | None = None,
+    max_daily_value: float | None = None,
 ) -> dict[str, Any]:
-    """Filter sales rows by date/text and aggregate the matches."""
-    term = search.strip().lower() if search else ""
-    filtered = [
-        row
-        for row in rows
-        if _in_range(row.date, date_from, date_to)
-        and (
-            not term
-            or term
-            in f"{row.product_code} {row.product_description} "
-            f"{row.group_code} {row.group_description}".lower()
-        )
-    ]
-    summary = build_sales_summary(filtered, top_n=top_n)
+    """Filter sales rows by period/text and aggregate the complete matches."""
+    filtered, _meta = filter_sales_rows(
+        rows,
+        date_from=date_from,
+        date_to=date_to,
+        nepali_month=nepali_month,
+        nepali_month_to=nepali_month_to,
+        year=year,
+    )
+    # Percentage contribution always uses the company total for the period,
+    # even when the product/group text search narrows the rows below.
+    company_total = sum((row.value for row in filtered), Decimal(0))
+    company_by_month: dict[tuple[str, int | None], Decimal] = defaultdict(Decimal)
+    for row in filtered:
+        company_by_month[(row.nepali_month, _nepali_year(row.nepali_miti))] += row.value
+    term = _normalize_text(search or "")
+    if term:
+        filtered = [
+            row
+            for row in filtered
+            if term
+            in _normalize_text(
+                f"{row.product_code} {row.product_description} "
+                f"{row.group_code} {row.group_description}"
+            )
+        ]
+    summary = build_sales_summary(
+        filtered,
+        top_n=top_n,
+        share_denominator=company_total,
+        share_denominator_by_month=company_by_month,
+    )
+    daily_entries = summary["daily"]
+    if min_daily_value is not None:
+        # Threshold applies to the aggregated daily revenue, never to the
+        # individual records that make up a day.
+        daily_entries = [entry for entry in daily_entries if entry["value"] >= min_daily_value]
+    if max_daily_value is not None:
+        daily_entries = [entry for entry in daily_entries if entry["value"] <= max_daily_value]
     ordered = sorted(filtered, key=lambda row: row.date, reverse=True)
+    samples = ordered[:limit]
     return {
         "search": search,
+        "company_total_value": _money(company_total),
         "row_count": summary["row_count"],
+        "distinct_days": summary["distinct_days"],
         "total_value": summary["total_value"],
         "total_qty": summary["total_qty"],
-        "period_start": summary["period_start"].isoformat() if summary["period_start"] else None,
-        "period_end": summary["period_end"].isoformat() if summary["period_end"] else None,
+        "average_daily_value": summary["average_daily_value"],
+        "highest_day": summary["highest_day"],
+        "lowest_day": summary["lowest_day"],
+        "daily": daily_entries,
+        "nepali_monthly": summary["nepali_monthly"],
+        "top_days": summary["top_days"],
+        "bottom_days": summary["bottom_days"],
+        "highest_nepali_month": summary["highest_nepali_month"],
+        "lowest_nepali_month": summary["lowest_nepali_month"],
+        "first_15_days": summary["first_15_days"],
+        "remaining_days": summary["remaining_days"],
+        "average_daily_qty": summary["average_daily_qty"],
+        "consistency": summary["consistency"],
+        "period_start": summary["period_start"],
+        "period_end": summary["period_end"],
         "monthly": [entry.model_dump(mode="json") for entry in summary["monthly"]],
+        "product_count": summary["product_count"],
+        "group_count": summary["group_count"],
+        "products": summary["products"],
+        "groups": summary["groups"],
         "top_products": [entry.model_dump(mode="json") for entry in summary["top_products"]],
         "top_groups": [entry.model_dump(mode="json") for entry in summary["top_groups"]],
-        "sample_rows": [_row_to_dict(row) for row in ordered[:limit]],
+        "sample_rows": [_row_to_dict(row) for row in samples],
+        "sample_rows_returned": len(samples),
+        "samples_truncated": len(ordered) > limit,
+        "nepali_month": summary["nepali_month"],
+        "nepali_month_to": summary["nepali_month_to"],
+        "nepali_year": summary["nepali_year"],
+        "effective_date_from": summary["effective_date_from"],
+        "effective_date_to": summary["effective_date_to"],
+        "not_found": summary["not_found"],
     }
 
 
@@ -608,55 +1180,93 @@ def build_account_query(
     top_n: int = 5,
     limit: int = 20,
 ) -> dict[str, Any]:
-    """Filter account rows by date/group/type/source/text and aggregate."""
-    term = search.strip().lower() if search else ""
+    """Filter account rows by date/group/type/source/text and aggregate.
+
+    Text search covers the exact API fields code, ledger, voucher number,
+    source, account group and type. Date filters are inclusive, no source is
+    excluded, and every total is calculated from the complete filtered set -
+    never from the displayed sample rows.
+    """
+    term = _normalize_text(search or "")
+    group_term = _normalize_text(account_group or "")
+    type_term = _normalize_text(account_type or "")
+    source_term = _normalize_text(source or "")
 
     def matches(row: AccountTransactionRow) -> bool:
         if not _in_range(row.date, date_from, date_to):
             return False
-        if account_group and row.account_group.upper() != account_group.upper():
+        if group_term and _normalize_text(row.account_group) != group_term:
             return False
-        if account_type and row.type.upper() != account_type.upper():
+        if type_term and _normalize_text(row.type) != type_term:
             return False
-        if source and row.source.upper() != source.upper():
+        if source_term and source_term not in _normalize_text(row.source):
             return False
-        return not term or term in f"{row.code} {row.ledger}".lower()
+        if term:
+            haystack = _normalize_text(
+                f"{row.code} {row.ledger} {row.voucher_number} {row.source} "
+                f"{row.account_group} {row.type}"
+            )
+            if term not in haystack:
+                return False
+        return True
 
     filtered = [row for row in rows if matches(row)]
     summary = build_account_summary(filtered, top_n=top_n)
 
-    ledger_volume: dict[tuple[str, str], dict[str, Decimal]] = defaultdict(
-        lambda: {"debit": Decimal(0), "credit": Decimal(0)}
+    ledger_volume: dict[tuple[str, str], dict[str, Any]] = defaultdict(
+        lambda: {
+            "debit": Decimal(0),
+            "credit": Decimal(0),
+            "rows": 0,
+            "vouchers": set(),
+            "date_min": None,
+            "date_max": None,
+        }
     )
     for row in filtered:
         entry = ledger_volume[(row.code, row.ledger)]
         entry["debit"] += row.debit
         entry["credit"] += row.credit
-    top_ledgers = [
+        entry["rows"] += 1
+        if row.voucher_number:
+            entry["vouchers"].add(row.voucher_number)
+        if row.date is not None:
+            entry["date_min"] = row.date if entry["date_min"] is None else min(entry["date_min"], row.date)
+            entry["date_max"] = row.date if entry["date_max"] is None else max(entry["date_max"], row.date)
+
+    ledger_entries = [
         {
             "code": code,
             "ledger": ledger,
             "debit": _money(values["debit"]),
             "credit": _money(values["credit"]),
             "net_debit_minus_credit": _money(values["debit"] - values["credit"]),
-            "volume": _money(values["debit"] + values["credit"]),
+            "balance_side": _balance_side(values["debit"] - values["credit"]),
+            "rows": values["rows"],
+            "voucher_count": len(values["vouchers"]),
+            "vouchers": sorted(values["vouchers"])[:20],
+            "date_min": values["date_min"].isoformat() if values["date_min"] else None,
+            "date_max": values["date_max"].isoformat() if values["date_max"] else None,
         }
         for (code, ledger), values in sorted(
             ledger_volume.items(),
             key=lambda item: item[1]["debit"] + item[1]["credit"],
             reverse=True,
-        )[:top_n]
+        )
     ]
 
     ordered = sorted(
         filtered, key=lambda row: (row.date is not None, row.date or date.min), reverse=True
     )
+    samples = ordered[:limit]
+    dates = [row.date for row in filtered if row.date is not None]
     return {
         "search": search,
         "account_group": account_group,
         "account_type": account_type,
         "source": source,
         "row_count": summary["row_count"],
+        "ledger_count": len(ledger_entries),
         "total_debit": summary["total_debit"],
         "total_credit": summary["total_credit"],
         "net_debit_minus_credit": _money(
@@ -664,8 +1274,14 @@ def build_account_query(
         ),
         "total_receivables": summary["total_receivables"],
         "total_payables": summary["total_payables"],
-        "top_ledgers": top_ledgers,
-        "sample_rows": [_row_to_dict(row) for row in ordered[:limit]],
+        "period_start": min(dates).isoformat() if dates else None,
+        "period_end": max(dates).isoformat() if dates else None,
+        "ledgers": ledger_entries[:1000],
+        "ledgers_truncated": len(ledger_entries) > 1000,
+        "top_ledgers": ledger_entries[:top_n],
+        "sample_rows": [_row_to_dict(row) for row in samples],
+        "sample_rows_returned": len(samples),
+        "samples_truncated": len(ordered) > limit,
     }
 
 
@@ -677,54 +1293,222 @@ def build_trial_balance(
     account_group: str | None = None,
     limit: int = 100,
 ) -> dict[str, Any]:
-    """Per-ledger debit/credit totals forming a trial balance."""
-    filtered = [
-        row
-        for row in rows
-        if _in_range(row.date, date_from, date_to)
-        and (not account_group or row.account_group.upper() == account_group.upper())
-    ]
-    ledgers: dict[tuple[str, str, str, str], dict[str, Decimal]] = defaultdict(
+    """One summarized row per account: opening, period and closing balances.
+
+    Opening uses every transaction before ``date_from`` (undated opening rows
+    included). Period movements are gross debit/credit inside the range.
+    Closing = opening + period movements, shown on its debit/credit side.
+    """
+    group_term = _normalize_text(account_group or "")
+
+    def key(row: AccountTransactionRow) -> tuple[str, str, str, str]:
+        return (row.code, row.ledger, row.account_group, row.type)
+
+    opening: dict[tuple[str, str, str, str], dict[str, Decimal]] = defaultdict(
         lambda: {"debit": Decimal(0), "credit": Decimal(0)}
     )
-    for row in filtered:
-        entry = ledgers[(row.code, row.ledger, row.account_group, row.type)]
-        entry["debit"] += row.debit
-        entry["credit"] += row.credit
+    period: dict[tuple[str, str, str, str], dict[str, Decimal]] = defaultdict(
+        lambda: {"debit": Decimal(0), "credit": Decimal(0)}
+    )
+    period_row_count = 0
+    opening_row_count = 0
+    for row in rows:
+        if group_term and _normalize_text(row.account_group) != group_term:
+            continue
+        if date_from is not None and (row.date is None or row.date < date_from):
+            bucket = opening[key(row)]
+            opening_row_count += 1
+        elif _in_range(row.date, date_from, date_to):
+            bucket = period[key(row)]
+            period_row_count += 1
+        else:
+            continue
+        bucket["debit"] += row.debit
+        bucket["credit"] += row.credit
 
     entries: list[dict[str, Any]] = []
-    total_debit_balances = Decimal(0)
-    total_credit_balances = Decimal(0)
-    for (code, ledger, group, row_type), values in sorted(ledgers.items(), key=lambda i: i[0][1]):
-        net = values["debit"] - values["credit"]
-        if net > 0:
-            total_debit_balances += net
-            side = "debit"
-        elif net < 0:
-            total_credit_balances += -net
-            side = "credit"
-        else:
-            side = "nil"
+    totals = {
+        "opening_debit": Decimal(0),
+        "opening_credit": Decimal(0),
+        "period_debit": Decimal(0),
+        "period_credit": Decimal(0),
+        "closing_debit": Decimal(0),
+        "closing_credit": Decimal(0),
+    }
+    for ledger_key in sorted(set(opening) | set(period), key=lambda item: item[1]):
+        code, ledger, group, row_type = ledger_key
+        opening_net = opening[ledger_key]["debit"] - opening[ledger_key]["credit"]
+        period_debit = period[ledger_key]["debit"]
+        period_credit = period[ledger_key]["credit"]
+        closing_net = opening_net + period_debit - period_credit
+        opening_debit = max(opening_net, Decimal(0))
+        opening_credit = max(-opening_net, Decimal(0))
+        closing_debit = max(closing_net, Decimal(0))
+        closing_credit = max(-closing_net, Decimal(0))
+        totals["opening_debit"] += opening_debit
+        totals["opening_credit"] += opening_credit
+        totals["period_debit"] += period_debit
+        totals["period_credit"] += period_credit
+        totals["closing_debit"] += closing_debit
+        totals["closing_credit"] += closing_credit
         entries.append(
             {
                 "code": code,
                 "ledger": ledger,
                 "account_group": group,
                 "type": row_type,
-                "debit": _money(values["debit"]),
-                "credit": _money(values["credit"]),
-                "net_debit_minus_credit": _money(net),
-                "balance_side": side,
+                "opening_debit": _money(opening_debit),
+                "opening_credit": _money(opening_credit),
+                "period_debit": _money(period_debit),
+                "period_credit": _money(period_credit),
+                "closing_debit": _money(closing_debit),
+                "closing_credit": _money(closing_credit),
+                "balance_side": _balance_side(closing_net),
+                # Legacy keys kept for older clients.
+                "debit": _money(period_debit),
+                "credit": _money(period_credit),
+                "net_debit_minus_credit": _money(closing_net),
             }
         )
 
     return {
-        "row_count": len(filtered),
+        "row_count": period_row_count,
+        "opening_row_count": opening_row_count,
         "ledger_count": len(entries),
-        "total_debit_balances": _money(total_debit_balances),
-        "total_credit_balances": _money(total_credit_balances),
+        "totals": {name: _money(value) for name, value in totals.items()},
+        "total_debit_balances": _money(totals["closing_debit"]),
+        "total_credit_balances": _money(totals["closing_credit"]),
         "entries": entries[:limit],
         "entries_truncated": len(entries) > limit,
+    }
+
+
+def _balance_side(value: Decimal) -> str:
+    if value > 0:
+        return "debit"
+    if value < 0:
+        return "credit"
+    return "nil"
+
+
+def build_general_ledger(
+    rows: list[AccountTransactionRow],
+    *,
+    ledger: str,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Per-account ledger statement with opening, running, closing balances.
+
+    Opening balance uses every transaction dated before ``date_from`` (plus
+    undated opening rows); the period contains transactions inside the range;
+    closing is opening + period debit - period credit. Balances are net
+    debit-positive, so a creditor's credit balance is negative with side
+    "credit" - the account's own nature is reported, never flipped.
+
+    An empty ``ledger`` produces the all-accounts summary (no running rows).
+    """
+    term = _normalize_text(ledger)
+
+    # Match on the exact Ledger field (normalized) or the ledger Code; never
+    # on Source (Opening/Sales Bill/Cash Bank/... all participate) and never
+    # on account group.
+    matching = (
+        [
+            row
+            for row in rows
+            if term in _normalize_text(row.ledger) or term == _normalize_text(row.code)
+        ]
+        if term
+        else rows
+    )
+    grouped: dict[tuple[str, str], list[AccountTransactionRow]] = defaultdict(list)
+    for row in matching:
+        grouped[(row.code, row.ledger)].append(row)
+
+    accounts: list[dict[str, Any]] = []
+    for (code, name), account_rows in sorted(grouped.items(), key=lambda item: item[0][1]):
+        opening = Decimal(0)
+        undated_rows = 0
+        for row in account_rows:
+            if date_from is not None and (row.date is None or row.date < date_from):
+                opening += row.debit - row.credit
+                if row.date is None:
+                    undated_rows += 1
+        if date_from is None and date_to is None:
+            period = list(account_rows)
+        else:
+            period = [
+                row
+                for row in account_rows
+                if row.date is not None and _in_range(row.date, date_from, date_to)
+            ]
+        period.sort(key=lambda row: (row.date or date.min, row.voucher_number, row.source))
+
+        running = opening
+        period_debit = Decimal(0)
+        period_credit = Decimal(0)
+        entries: list[dict[str, Any]] = []
+        for row in period:
+            period_debit += row.debit
+            period_credit += row.credit
+            running += row.debit - row.credit
+            if not term:
+                # All-accounts mode is a summary; running rows would be huge.
+                continue
+            entries.append(
+                {
+                    "date": row.date.isoformat() if row.date else None,
+                    "voucher_number": row.voucher_number,
+                    "source": row.source,
+                    "narration": None,  # not provided by the accounting API
+                    "debit": _money(row.debit),
+                    "credit": _money(row.credit),
+                    "running_balance": _money(running),
+                }
+            )
+
+        closing = running
+        accounts.append(
+            {
+                "code": code,
+                "ledger": name,
+                "account_group": account_rows[0].account_group,
+                "type": account_rows[0].type,
+                "opening_balance": _money(opening),
+                "opening_side": _balance_side(opening),
+                "period_debit": _money(period_debit),
+                "period_credit": _money(period_credit),
+                "net_change": _money(period_debit - period_credit),
+                "closing_balance": _money(closing),
+                "closing_side": _balance_side(closing),
+                "row_count": len(period),
+                "entry_count": len(entries),
+                "entries": entries[:limit],
+                "entries_truncated": len(entries) > limit,
+                "entries_omitted": not term,
+                "undated_rows": undated_rows,
+            }
+        )
+
+    total_debit = sum((row.debit for row in rows), Decimal(0))
+    total_credit = sum((row.credit for row in rows), Decimal(0))
+    return {
+        "search": ledger,
+        "mode": "account" if term else "all-accounts",
+        "date_from": date_from.isoformat() if date_from else None,
+        "date_to": date_to.isoformat() if date_to else None,
+        "matched_accounts": len(accounts),
+        "accounts": accounts[:1000],
+        "accounts_truncated": len(accounts) > 1000,
+        "missing_fields": ["narration"],
+        "source_check": {
+            "total_debit": _money(total_debit),
+            "total_credit": _money(total_credit),
+            "difference": _money(total_debit - total_credit),
+            "balanced": total_debit == total_credit,
+        },
     }
 
 
@@ -997,10 +1781,32 @@ class AccountingService:
         date_from: date | None = None,
         date_to: date | None = None,
         top_n: int = 5,
+        nepali_month: str | None = None,
+        nepali_month_to: str | None = None,
+        year: int | None = None,
     ) -> SalesSummaryResponse:
         dataset, cached = await self._sales_dataset()
         summary = build_sales_summary(
-            dataset.rows, date_from=date_from, date_to=date_to, top_n=top_n
+            dataset.rows,
+            date_from=date_from,
+            date_to=date_to,
+            top_n=top_n,
+            nepali_month=nepali_month,
+            nepali_month_to=nepali_month_to,
+            year=year,
+        )
+        log.info(
+            "sales_report",
+            operation="summary",
+            requested_nepali_month=nepali_month,
+            requested_nepali_month_to=nepali_month_to,
+            requested_year=year,
+            applied_date_from=summary["effective_date_from"],
+            applied_date_to=summary["effective_date_to"],
+            matched_rows=summary["row_count"],
+            distinct_days=summary["distinct_days"],
+            total_value=summary["total_value"],
+            total_qty=summary["total_qty"],
         )
         return SalesSummaryResponse(
             source="accounting-sales-register",
@@ -1059,6 +1865,26 @@ class AccountingService:
         result["skipped_rows"] = dataset.skipped
         return result
 
+    async def general_ledger(
+        self,
+        *,
+        ledger: str,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        dataset, _cached = await self._transaction_dataset()
+        result = build_general_ledger(
+            dataset.rows,
+            ledger=ledger,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+        )
+        result["source_row_count"] = len(dataset.rows)
+        result["skipped_rows"] = dataset.skipped
+        return result
+
     async def sales_query(
         self,
         *,
@@ -1067,6 +1893,11 @@ class AccountingService:
         search: str | None = None,
         top_n: int = 5,
         limit: int = 20,
+        nepali_month: str | None = None,
+        nepali_month_to: str | None = None,
+        year: int | None = None,
+        min_daily_value: float | None = None,
+        max_daily_value: float | None = None,
     ) -> dict[str, Any]:
         dataset, _cached = await self._sales_dataset()
         result = build_sales_query(
@@ -1076,6 +1907,25 @@ class AccountingService:
             search=search,
             top_n=top_n,
             limit=limit,
+            nepali_month=nepali_month,
+            nepali_month_to=nepali_month_to,
+            year=year,
+            min_daily_value=min_daily_value,
+            max_daily_value=max_daily_value,
+        )
+        log.info(
+            "sales_report",
+            operation="query",
+            requested_nepali_month=nepali_month,
+            requested_nepali_month_to=nepali_month_to,
+            requested_year=year,
+            search=search,
+            applied_date_from=result["effective_date_from"],
+            applied_date_to=result["effective_date_to"],
+            matched_rows=result["row_count"],
+            distinct_days=result["distinct_days"],
+            total_value=result["total_value"],
+            total_qty=result["total_qty"],
         )
         result["source_row_count"] = len(dataset.rows)
         result["skipped_rows"] = dataset.skipped

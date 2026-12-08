@@ -9,15 +9,20 @@ The user may ask anything, in any language and any phrasing. Flow:
 3. The model answers from the tool result only: same language as the user,
    only what was asked, briefly, and it says so when the data has no answer.
 
-Provider selection: OpenRouter when its key is set, otherwise the
-OpenAI-compatible local endpoint (Ollama). Keys stay server-side.
+Provider selection: configured providers are tried in order — OpenRouter
+when its key is set, then the OpenAI-compatible endpoint (Ollama local by
+default). A provider that fails with 401/402/403/429 (key expired, credits
+finished, quota/rate-limited) is demoted for a cooldown and traffic switches
+to the next provider; transient errors fall back for that request only.
+Keys stay server-side.
 """
 
 import asyncio
 import json
 import re
+import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from functools import lru_cache
@@ -28,6 +33,7 @@ import httpx
 import structlog
 
 from app.core.config import Settings, get_settings
+from app.services.chat_cache import ChatResponseCache, cache_tenant_id, get_chat_cache
 from app.services.mcp_reports import (
     MCPReportClient,
     ReportingNotConfiguredError,
@@ -44,9 +50,10 @@ _TOOLS = {
     "query_sales_transactions",
     "query_account_transactions",
     "get_trial_balance",
+    "get_general_ledger",
     "none",
 }
-_PRESENTATIONS = {"text", "table", "bar", "line", "pie"}
+_PRESENTATIONS = {"text", "table", "bar", "line", "area", "pie"}
 # When a data source is configured, the chat may only use its tools.
 _SOURCE_TOOLS: dict[str, set[str]] = {
     "sales": {"get_sales_summary", "query_sales_transactions", "none"},
@@ -54,6 +61,7 @@ _SOURCE_TOOLS: dict[str, set[str]] = {
         "get_account_summary",
         "query_account_transactions",
         "get_trial_balance",
+        "get_general_ledger",
         "none",
     },
     # No upstream API or domain tools exist yet for these.
@@ -71,12 +79,66 @@ class ChatProviderError(RuntimeError):
     """Raised when the AI provider is unreachable or returns invalid data."""
 
 
+@dataclass
+class ChatUsage:
+    """Token consumption of one or more provider completions."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cost_usd: float | None = None
+
+    def add(self, other: "ChatUsage") -> "ChatUsage":
+        self.prompt_tokens += other.prompt_tokens
+        self.completion_tokens += other.completion_tokens
+        self.total_tokens += other.total_tokens
+        if other.cost_usd is not None:
+            self.cost_usd = (self.cost_usd or 0.0) + other.cost_usd
+        return self
+
+
+def _usage_from_response(data: Any) -> ChatUsage:
+    """Extract usage from an OpenAI-compatible completion response."""
+    if not isinstance(data, dict) or not isinstance(data.get("usage"), dict):
+        return ChatUsage()
+    raw: dict[str, Any] = data["usage"]
+
+    def _int(*keys: str) -> int:
+        for key in keys:
+            try:
+                return int(raw[key])
+            except (KeyError, TypeError, ValueError):
+                continue
+        return 0
+
+    prompt = _int("prompt_tokens", "input_tokens")
+    completion = _int("completion_tokens", "output_tokens")
+    total = _int("total_tokens") or prompt + completion
+    cost = raw.get("cost", raw.get("cost_usd"))
+    return ChatUsage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=total,
+        cost_usd=float(cost) if isinstance(cost, (int, float)) else None,
+    )
+
+
+@dataclass(frozen=True)
+class _CompletionResult:
+    content: str
+    provider_name: str | None
+    usage: ChatUsage
+
+
 @dataclass(frozen=True)
 class ChatAnswer:
     answer: str
     tool_used: str | None
     data: dict[str, Any] | None = None
     presentation: str = "text"
+    provider_used: str | None = None
+    usage: ChatUsage = field(default_factory=ChatUsage)
+    usage_by_provider: dict[str, ChatUsage] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -94,6 +156,8 @@ class ChatIntent:
     account_type: str | None = None
     source: str | None = None
     presentation: str = "text"
+    min_daily_value: float | None = None
+    max_daily_value: float | None = None
 
 
 @dataclass(frozen=True)
@@ -133,9 +197,12 @@ _DATA_QUESTION_TERMS = (
     "amount",
 )
 _ENTITY_PATTERNS = (
-    r"ledger\s+of\s+(.+)$",
+    r"ledger\s+(?:of|for)\s+(.+)$",
     r"trial\s+balance\s+of\s+(.+)$",
     r"khata\s+(?:of|:)?\s*(.+)$",
+    r"(?:general\s+)?ledger\s*[:\-]\s*(.+)$",
+    r"statement\s+(?:of|for)\s+(.+)$",
+    r"ledger\s+([A-Z].+)$",
     r"^(.+?)\s+ka\s+(?:ledger|khata)\b",
     r"^(.+?)\s+ko\s+(?:ledger|khata)\b",
 )
@@ -183,6 +250,128 @@ def _is_data_question(question: str) -> bool:
     return any(term in lowered for term in _DATA_QUESTION_TERMS)
 
 
+_VOUCHER_TOKEN = re.compile(r"\b[A-Za-z]{2,6}/\d{1,6}/[A-Za-z0-9-]+\b")
+_MONTHS = {
+    "january": 1,
+    "february": 2,
+    "march": 3,
+    "april": 4,
+    "may": 5,
+    "june": 6,
+    "july": 7,
+    "august": 8,
+    "september": 9,
+    "october": 10,
+    "november": 11,
+    "december": 12,
+}
+_DATE_DAY = re.compile(
+    r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(" + "|".join(_MONTHS) + r")\s+(\d{4})\b",
+    flags=re.IGNORECASE,
+)
+_DATE_MONTH = re.compile(
+    r"\b(" + "|".join(_MONTHS) + r")\s+(\d{4})\b", flags=re.IGNORECASE
+)
+# Voucher Source vocabulary of the accounting API (not voucher-number prefixes).
+_SOURCE_PHRASES = (
+    ("journal voucher", "Journal Voucher"),
+    ("journal", "Journal Voucher"),
+    ("cash bank", "Cash Bank"),
+    ("cash/bank", "Cash Bank"),
+    ("purchase invoice", "Purchase Invoice"),
+    ("sales bill", "Sales Bill"),
+    ("credit note", "Credit Note"),
+    ("debit note", "Debit Note"),
+)
+
+_NEPALI_MONTH_NAMES = (
+    "Baisakh",
+    "Jestha",
+    "Ashadh",
+    "Shrawan",
+    "Bhadra",
+    "Ashwin",
+    "Kartik",
+    "Mangsir",
+    "Poush",
+    "Magh",
+    "Falgun",
+    "Chaitra",
+)
+
+
+def _nepali_month_hints(question: str) -> tuple[list[str], int | None]:
+    """Nepali month names in question order plus an explicit year.
+
+    Month_Name filtering is resolved against the real dataset in the MCP
+    server; this only forwards what the user wrote.
+    """
+    lowered = question.lower()
+    found = sorted(
+        (lowered.find(month.lower()), month)
+        for month in _NEPALI_MONTH_NAMES
+        if month.lower() in lowered
+    )
+    year_match = re.search(r"\b(20\d{2})\b", question)
+    return [month for _, month in found], int(year_match.group(1)) if year_match else None
+
+
+def _extract_date_range(question: str) -> tuple[date, date] | None:
+    """Best-effort deterministic date range from explicit dates in the text."""
+    days = [
+        date(int(year), _MONTHS[month.lower()], int(day))
+        for day, month, year in _DATE_DAY.findall(question)
+    ]
+    if days:
+        return min(days), max(days)
+    months = [(_MONTHS[name.lower()], int(year)) for name, year in _DATE_MONTH.findall(question)]
+    if months:
+        month, year = months[0]
+        start = date(year, month, 1)
+        end = date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1)
+        return start, end
+    return None
+
+
+def _question_hints(question: str) -> dict[str, Any]:
+    """Deterministic identifiers in a question, independent of the LLM.
+
+    These are vocabulary/format hints, not answers: they make sure a ledger,
+    voucher number, voucher source, account group or type named by the user
+    reaches the right MCP filter even when the small model misses it.
+    """
+    lowered = question.lower()
+    voucher = _VOUCHER_TOKEN.search(question)
+    search = voucher.group(0) if voucher else None
+    if search is None and ("value added tax" in lowered or re.search(r"\bvat\b", lowered)):
+        search = "VALUE ADDED TAX"
+
+    def amount(pattern: str) -> float | None:
+        match = re.search(pattern + r"\s*(?:npr|rs\.?)?\s*([\d,]+(?:\.\d+)?)", lowered)
+        if not match:
+            return None
+        try:
+            return float(match.group(1).replace(",", ""))
+        except ValueError:
+            return None
+
+    top_match = re.search(r"\btop\s+(\d{1,2})\b", lowered)
+    return {
+        "search": search,
+        "source": next((value for phrase, value in _SOURCE_PHRASES if phrase in lowered), None),
+        "account_group": "CURRENT LIABILITIES" if "current liabilit" in lowered else None,
+        "account_type": "Liabilities"
+        if "liabilit" in lowered and "current liabilit" not in lowered
+        else None,
+        "top_n": min(max(int(top_match.group(1)), 1), 20) if top_match else None,
+        "min_daily_value": amount(r"(?:above|over|more than|beshi|bhanda beshi)"),
+        "max_daily_value": amount(r"(?:below|under|less than|kam|bhanda kam)"),
+        "wants_rows": bool(
+            re.search(r"\b(dashboard|table|transactions?|records?|details?|list)\b", lowered)
+        ),
+    }
+
+
 _HISTORY_TURNS = 6
 _HISTORY_MESSAGE_CHARS = 600
 
@@ -202,6 +391,32 @@ def _history_transcript(history: Sequence[ChatTurn]) -> str:
     return "\n".join(lines)
 
 
+def _elapsed_ms(started: float) -> float:
+    return round((time.perf_counter() - started) * 1000, 1)
+
+
+_LLM_LIST_LIMIT = 12
+
+
+def _compact_for_llm(value: Any, depth: int = 0) -> Any:
+    """Trim huge tool results before they are sent to the model.
+
+    The complete result is still returned to the frontend; the model only
+    needs summary fields and a few rows to explain them, and the local model
+    has a small context window.
+    """
+    if depth > 4:
+        return "…"
+    if isinstance(value, dict):
+        return {key: _compact_for_llm(item, depth + 1) for key, item in value.items()}
+    if isinstance(value, list):
+        trimmed = [_compact_for_llm(item, depth + 1) for item in value[:_LLM_LIST_LIMIT]]
+        if len(value) > _LLM_LIST_LIMIT:
+            trimmed.append(f"… {len(value) - _LLM_LIST_LIMIT} more")
+        return trimmed
+    return value
+
+
 def _parse_date(value: Any) -> date | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -209,6 +424,28 @@ def _parse_date(value: Any) -> date | None:
         return date.fromisoformat(value.strip()[:10])
     except ValueError:
         return None
+
+
+def _split_questions(message: str) -> list[str]:
+    """Split a message that clearly contains several questions.
+
+    Conservative: only splits on separate lines or on two or more question
+    marks, never inside one sentence.
+    """
+    lines = [line.strip() for line in message.splitlines() if line.strip()]
+    candidates = []
+    for line in lines:
+        cleaned = re.sub(r"^(?:[-*•]|\d+[.)])\s*", "", line).strip()
+        if len(cleaned) >= 8:
+            candidates.append(cleaned)
+    if len(candidates) >= 2:
+        return candidates[:5]
+    if message.count("?") >= 2:
+        parts = [f"{part.strip()}?" for part in re.split(r"\?\s*", message) if part.strip()]
+        parts = [part for part in parts if len(part) >= 8]
+        if len(parts) >= 2:
+            return parts[:5]
+    return [message]
 
 
 def parse_intent(text: str) -> ChatIntent:
@@ -237,6 +474,13 @@ def parse_intent(text: str) -> ChatIntent:
             return value.strip()[:100]
         return None
 
+    def optional_float(key: str) -> float | None:
+        value = raw.get(key)
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
     presentation = raw.get("presentation")
     return ChatIntent(
         tool=str(tool),
@@ -252,6 +496,8 @@ def parse_intent(text: str) -> ChatIntent:
         account_group=optional_text("account_group"),
         account_type=optional_text("account_type"),
         source=optional_text("source"),
+        min_daily_value=optional_float("min_daily_value"),
+        max_daily_value=optional_float("max_daily_value"),
     )
 
 
@@ -296,10 +542,15 @@ Tools:
   "search", the group in "account_group", kind in "account_type"
   (Assets/Liabilities/Income/Expenditure), voucher kind in "source".
 - "get_trial_balance": a company-wide trial balance or ledger-wise closing
-  balances. Use it only when no specific party/ledger is named.
+  balances. Use it only when no specific party/ledger is named and the user
+  explicitly asks for a trial balance.
+- "get_general_ledger": a General Ledger statement for one account/party
+  (opening balance, transactions with running balance, closing balance).
+  Use it for "general ledger", "ledger statement", "khata", "statement of
+  account" of a named party. Put the exact account name in "search".
 Presentation: "table" if the user asks for a table/list/talika; "pie" for
-pie/donut; "line" for line/trend graph; "bar" for bar/graph/chart;
-otherwise "text".
+pie/donut; "line" for line/trend graph; "area" for area graph; "bar" for
+bar/graph/chart; otherwise "text".
 - "none": greetings or anything not needing company data.
 Prefer the query tools whenever the question is about something specific;
 use the summary tools for overall totals and trends.
@@ -345,9 +596,84 @@ tool_result JSON provided. Rules:
   entry count, total debit, total credit and net balance from the result.
   Do not repeat individual rows: the interface already displays the sample
   rows as a table.
-- If "presentation" is table/pie/line/bar, the interface renders that view:
-  give a one-line summary of the figures and never say you cannot display it.
+- For a General Ledger result ("accounts"): state each account's name,
+  opening balance, period debit, period credit and closing balance with its
+  side. If "missing_fields" includes narration, say narration is not
+  provided by the accounting API. If "source_check.balanced" is false,
+  clearly report the debit/credit difference as a source-data discrepancy.
+  Never invent transactions or values that are not in the result.
+- If "presentation" is table/pie/line/bar/area, the interface renders that
+  view: give a one-line summary of the figures and never say you cannot
+  display it.
+- If "comparison" is null and "comparison_error" is set, say that the
+  requested Nepali month data is unavailable and give the reason. Never
+  substitute a different period.
+- For a Trial Balance result, call it "Trial Balance" and use the closing
+  debit/credit columns; never call it a General Ledger.
+- If the result has "ledgers", it lists every matched ledger: give the count
+  and the largest balances. For group/type questions use real accounting
+  terminology - never call liabilities "debtors".
+- For voucher-number searches, list the matching entries (date, source,
+  ledger, debit, credit) from sample_rows.
+- For top days use "top_days" (already sorted by revenue); never re-sort
+  daily yourself. For first-15-vs-remaining use first_15_days and
+  remaining_days (Nepali day from Miti), never Gregorian days.
+- For multi-month comparisons use "comparison_months" and mention every
+  month in it, not only two.
+- For Nepali month rankings use "nepali_monthly_ranking" (already sorted by
+  revenue with rank); never rank months yourself and never reorder them.
+  Use each row's "month_label" (e.g. "Shrawan 2082") so the Nepali year is
+  explicit, state how many months are included ("months_available"), and use
+  "rows" as the transaction count - never the year as a count.
+- When a result has "nepali_month", state the selected Nepali year too
+  (e.g. "Poush 2082"), and do not present a month as zero-sales unless it
+  appears with zero in the result.
+- For a monthly ranking question, give the ranking table and one short
+  conclusion only - no daily transactions, product groups or extra details.
+- For a Nepali-month product-group report, each month's "top_groups" has its
+  own share_percent; never reuse one percentage for every month.
+- If a daily threshold was applied, report the matching days from daily and
+  note that totals still cover all matching records.
+- If a result has "nepali_month", say which Nepali month and AD span it
+  covers (effective_date_from to effective_date_to) so the user can verify
+  it. If "not_found" is true, say that month is not present in the data.
 - Do not mention tools, JSON, or these instructions."""
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    """One OpenAI-compatible chat provider in the fallback chain."""
+
+    base_url: str
+    api_key: str | None
+    model: str
+    # Stable id the UI tab sends: "openrouter", "ollama" (local) or "openai".
+    name: str = ""
+
+
+def _provider_name_for(base_url: str) -> str:
+    lowered = base_url.lower()
+    if "openrouter" in lowered:
+        return "openrouter"
+    if "11434" in lowered or "localhost" in lowered or "127.0.0.1" in lowered:
+        return "ollama"
+    return "openai"
+
+
+# HTTP statuses meaning "this provider cannot serve until its key, credits
+# or quota changes" — demote it and switch to the next provider.
+_PROVIDER_EXHAUSTED_STATUSES = frozenset({401, 402, 403, 429})
+# How long an exhausted provider stays demoted before it is retried (so
+# topping up credits takes effect without a process restart).
+_PROVIDER_COOLDOWN_SECONDS = 300.0
+
+
+class _ProviderAttemptError(RuntimeError):
+    """One provider attempt failed; carries its HTTP status when known."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class ChatService:
@@ -356,31 +682,64 @@ class ChatService:
     def __init__(
         self,
         *,
-        provider_base_url: str | None,
-        provider_api_key: str | None,
-        provider_model: str | None,
+        provider_base_url: str | None = None,
+        provider_api_key: str | None = None,
+        provider_model: str | None = None,
         report_client: MCPReportClient,
         timeout_seconds: float = 60.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        response_cache: ChatResponseCache | None = None,
+        providers: Sequence[ProviderConfig] | None = None,
     ) -> None:
-        self._base_url = provider_base_url.rstrip("/") if provider_base_url else None
-        self._api_key = provider_api_key
-        self._model = provider_model
+        if providers is None:
+            providers = (
+                [
+                    ProviderConfig(
+                        base_url=provider_base_url.rstrip("/"),
+                        api_key=provider_api_key,
+                        model=provider_model,
+                        name=_provider_name_for(provider_base_url),
+                    )
+                ]
+                if provider_base_url and provider_model
+                else []
+            )
+        self._providers = [
+            ProviderConfig(
+                base_url=provider.base_url.rstrip("/"),
+                api_key=provider.api_key,
+                model=provider.model,
+                name=provider.name or _provider_name_for(provider.base_url),
+            )
+            for provider in providers
+        ]
+        # Primary-provider views kept for backward compatibility.
+        primary = self._providers[0] if self._providers else None
+        self._base_url = primary.base_url if primary else None
+        self._api_key = primary.api_key if primary else provider_api_key
+        self._model = primary.model if primary else provider_model
+        # Monotonic deadline per provider index; 0 = not demoted.
+        self._exhausted_until: list[float] = [0.0] * len(self._providers)
         self._report_client = report_client
         self._timeout_seconds = timeout_seconds
         self._transport = transport
+        self._response_cache = response_cache
 
     @classmethod
     def from_settings(cls, settings: Settings, report_client: MCPReportClient) -> "ChatService":
+        # Ordered fallback chain: OpenRouter first, then the OpenAI-compatible
+        # provider (real OpenAI or local Ollama). If the primary's credits run
+        # out (402), key expires (401/403) or it rate-limits (429), chat
+        # switches to the next provider automatically.
+        providers: list[ProviderConfig] = []
         if settings.openrouter_api_key and settings.openrouter_api_key.get_secret_value():
-            return cls(
-                provider_base_url=str(
-                    settings.openrouter_base_url or "https://openrouter.ai/api/v1"
-                ),
-                provider_api_key=settings.openrouter_api_key.get_secret_value(),
-                provider_model=settings.openrouter_model or "openai/gpt-4o-mini",
-                report_client=report_client,
-                timeout_seconds=settings.ai_timeout_seconds,
+            providers.append(
+                ProviderConfig(
+                    base_url=str(settings.openrouter_base_url or "https://openrouter.ai/api/v1"),
+                    api_key=settings.openrouter_api_key.get_secret_value(),
+                    model=settings.openrouter_model or "openai/gpt-4o-mini",
+                    name="openrouter",
+                )
             )
         if settings.openai_base_url or settings.openai_model or settings.openai_api_key:
             key = (
@@ -388,65 +747,234 @@ class ChatService:
                 if settings.openai_api_key and settings.openai_api_key.get_secret_value()
                 else "ollama"
             )
-            return cls(
-                provider_base_url=str(settings.openai_base_url or "http://localhost:11434/v1"),
-                provider_api_key=key,
-                provider_model=settings.openai_model or "qwen2.5:7b",
-                report_client=report_client,
-                timeout_seconds=settings.ai_timeout_seconds,
+            fallback_base_url = str(
+                settings.openai_base_url or "http://localhost:11434/v1"
             )
+            fallback = ProviderConfig(
+                base_url=fallback_base_url,
+                api_key=key,
+                model=settings.openai_model or "qwen2.5:7b",
+                name=_provider_name_for(fallback_base_url),
+            )
+            if fallback not in providers:
+                providers.append(fallback)
         return cls(
-            provider_base_url=None,
-            provider_api_key=None,
-            provider_model=None,
+            providers=providers,
             report_client=report_client,
             timeout_seconds=settings.ai_timeout_seconds,
+            response_cache=get_chat_cache(),
         )
 
-    async def _complete(self, messages: list[dict[str, str]]) -> str:
-        if not self._base_url or not self._model:
+    def _provider_indexes(self, provider: str | None) -> list[int]:
+        """Ordered provider indexes for one completion.
+
+        ``None``/``"auto"`` (the UI tab's default): the whole chain in
+        order, skipping demoted providers. A specific name (the UI tab the
+        user picked): only that provider — manual means manual.
+        """
+        if provider and provider != "auto":
+            matched = [
+                index
+                for index, candidate in enumerate(self._providers)
+                if candidate.name == provider
+            ]
+            if not matched:
+                raise ChatNotConfiguredError(
+                    f"AI provider '{provider}' is not configured"
+                )
+            return matched[:1]
+        now = time.monotonic()
+        available = [
+            index for index, deadline in enumerate(self._exhausted_until) if deadline <= now
+        ]
+        # Every provider demoted: retry anyway rather than fail fast.
+        return available or list(range(len(self._providers)))
+
+    async def _complete(
+        self, messages: list[dict[str, str]], provider: str | None = None
+    ) -> str:
+        result = await self._complete_detailed(messages, provider)
+        return result.content
+
+    async def _complete_detailed(
+        self, messages: list[dict[str, str]], provider: str | None = None
+    ) -> _CompletionResult:
+        """Try providers until one answers; return content, provider and usage.
+
+        Exhausted providers (401/402/403/429) are demoted for
+        ``_PROVIDER_COOLDOWN_SECONDS`` so later calls go straight to the
+        fallback instead of paying a failed request first; other failures
+        fall back for this request only.
+        """
+        if not self._providers:
             raise ChatNotConfiguredError("no AI provider is configured")
+        indexes = self._provider_indexes(provider)
+        last_error: _ProviderAttemptError | None = None
+        for index in indexes:
+            current = self._providers[index]
+            try:
+                return await self._complete_via(current, messages)
+            except _ProviderAttemptError as exc:
+                last_error = exc
+                if exc.status_code in _PROVIDER_EXHAUSTED_STATUSES:
+                    self._exhausted_until[index] = time.monotonic() + _PROVIDER_COOLDOWN_SECONDS
+                    log.warning(
+                        "chat_provider_exhausted",
+                        provider=current.base_url,
+                        provider_name=current.name,
+                        model=current.model,
+                        status=exc.status_code,
+                        cooldown_seconds=_PROVIDER_COOLDOWN_SECONDS,
+                        has_fallback=len(indexes) > 1,
+                    )
+                else:
+                    log.warning(
+                        "chat_provider_failed",
+                        provider=current.base_url,
+                        provider_name=current.name,
+                        model=current.model,
+                        status=exc.status_code,
+                    )
+        raise ChatProviderError("AI provider request failed") from last_error
+
+    async def _complete_via(
+        self, provider: ProviderConfig, messages: list[dict[str, str]]
+    ) -> _CompletionResult:
         headers = {"Content-Type": "application/json"}
-        if self._api_key:
-            headers["Authorization"] = f"Bearer {self._api_key}"
+        if provider.api_key:
+            headers["Authorization"] = f"Bearer {provider.api_key}"
         try:
             async with httpx.AsyncClient(
                 timeout=self._timeout_seconds, transport=self._transport
             ) as client:
                 payload: dict[str, Any] = {
-                    "model": self._model,
+                    "model": provider.model,
                     "messages": messages,
                     "temperature": 0,
+                    # Cap the reservation: without max_tokens OpenRouter
+                    # budgets for the model's worst-case output and rejects
+                    # free-tier/low-credit keys with HTTP 402 even for a
+                    # one-word reply. Answers here are brief by design.
+                    "max_tokens": 1000,
                 }
-                if "11434" in self._base_url:
+                if "11434" in provider.base_url:
                     # Local Ollama defaults to a small context window.
                     payload["options"] = {"num_ctx": 8192}
                 response = await client.post(
-                    f"{self._base_url}/chat/completions",
+                    f"{provider.base_url}/chat/completions",
                     headers=headers,
                     json=payload,
                 )
         except httpx.HTTPError as exc:
-            raise ChatProviderError("AI provider request failed") from exc
+            raise _ProviderAttemptError("AI provider request failed") from exc
         if response.status_code != 200:
-            log.warning("chat_provider_http_error", status=response.status_code)
-            raise ChatProviderError("AI provider returned an error")
+            log.warning(
+                "chat_provider_http_error",
+                status=response.status_code,
+                provider=provider.base_url,
+                model=provider.model,
+            )
+            raise _ProviderAttemptError(
+                "AI provider returned an error", status_code=response.status_code
+            )
         try:
-            content = response.json()["choices"][0]["message"]["content"]
+            payload_data = response.json()
+            content = payload_data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise ChatProviderError("AI provider returned invalid data") from exc
+            raise _ProviderAttemptError("AI provider returned invalid data") from exc
         if not isinstance(content, str) or not content.strip():
-            raise ChatProviderError("AI provider returned empty content")
-        return content
+            raise _ProviderAttemptError("AI provider returned empty content")
+        return _CompletionResult(
+            content=content,
+            provider_name=provider.name or None,
+            usage=_usage_from_response(payload_data),
+        )
 
-    async def _sales_comparison(self, intent: ChatIntent) -> dict[str, Any]:
+    async def _sales_comparison(
+        self,
+        intent: ChatIntent,
+        *,
+        nepali_months: Sequence[str] = (),
+        nepali_year: int | None = None,
+    ) -> dict[str, Any]:
         """Fetch two sales periods and compute the difference in backend code.
 
-        Explicit periods are honored only when they overlap the latest data
-        available; otherwise (e.g. "last month" when the source lags) the
-        comparison falls back to the latest two months present in the data.
+        Two named Nepali months are compared independently by Month_Name, in
+        chronological order. Otherwise explicit periods are honored only when
+        they overlap the latest data available; if not (e.g. "last month"
+        when the source lags), the comparison falls back to the latest two
+        months present in the data.
         """
         client = self._report_client
+        if len(nepali_months) >= 2:
+            ordered = sorted(nepali_months, key=_NEPALI_MONTH_NAMES.index)
+            summaries = await asyncio.gather(
+                *[
+                    client.sales_summary(nepali_month=name, year=nepali_year, top_n=intent.top_n)
+                    for name in ordered
+                ]
+            )
+            months: list[dict[str, Any]] = []
+            previous_value: float | None = None
+            for name, summary in zip(ordered, summaries, strict=True):
+                percent = None
+                if previous_value:
+                    percent = round(
+                        (summary.total_value - previous_value) / previous_value * 100, 2
+                    )
+                months.append(
+                    {
+                        "month": name,
+                        "nepali_year": summary.nepali_year,
+                        "date_from": summary.effective_date_from.isoformat()
+                        if summary.effective_date_from
+                        else None,
+                        "date_to": summary.effective_date_to.isoformat()
+                        if summary.effective_date_to
+                        else None,
+                        "total_value": summary.total_value,
+                        "total_qty": summary.total_qty,
+                        "row_count": summary.row_count,
+                        "percent_change": percent,
+                    }
+                )
+                previous_value = summary.total_value
+
+            def period(entry: dict[str, Any]) -> dict[str, Any]:
+                return {
+                    "label": entry["month"],
+                    "row_count": entry["row_count"],
+                    "date_from": entry["date_from"],
+                    "date_to": entry["date_to"],
+                    "summary": entry,
+                }
+
+            missing = [entry["month"] for entry in months if entry["row_count"] == 0]
+            result: dict[str, Any] = {
+                "comparison_months": months,
+                "comparison": None,
+                "current_period": period(months[-1]),
+                "previous_period": period(months[0]),
+            }
+            if len(missing) == len(months):
+                result["comparison_error"] = "No sales data for the requested Nepali months" + (
+                    f" in {nepali_year}" if nepali_year else ""
+                )
+            elif missing:
+                result["comparison_error"] = f"No sales data for {', '.join(missing)}"
+            else:
+                first, last = months[0], months[-1]
+                difference = round(last["total_value"] - first["total_value"], 2)
+                result["comparison"] = {
+                    "current_total": last["total_value"],
+                    "previous_total": first["total_value"],
+                    "difference": difference,
+                    "percent_change": round(difference / first["total_value"] * 100, 2)
+                    if first["total_value"]
+                    else None,
+                }
+            return result
+
         latest = await client.sales_summary(top_n=1)
         latest_end = latest.period_end
         explicit = intent.date_from and intent.date_to
@@ -505,7 +1033,65 @@ class ChatService:
         as_of_date: date | None = None,
         history: Sequence[ChatTurn] = (),
         source: str | None = None,
+        provider: str | None = None,
     ) -> ChatAnswer:
+        parts = _split_questions(question)
+        if len(parts) > 1:
+            # Several questions in one message: answer each with the normal
+            # grounded pipeline and combine the results.
+            answers = []
+            providers_used: list[str | None] = []
+            combined_usage = ChatUsage()
+            combined_by_provider: dict[str, ChatUsage] = {}
+            for part in parts:
+                result = await self.answer(
+                    part, as_of_date=as_of_date, history=history, source=source, provider=provider
+                )
+                answers.append(f"**{part}**\n{result.answer}")
+                providers_used.append(result.provider_used)
+                combined_usage.add(result.usage)
+                for name, item in result.usage_by_provider.items():
+                    combined_by_provider.setdefault(name, ChatUsage()).add(item)
+            combined_provider = (
+                providers_used[0]
+                if providers_used and len(set(providers_used)) == 1
+                else None
+            )
+            return ChatAnswer(
+                answer="\n\n".join(answers),
+                tool_used=None,
+                provider_used=combined_provider,
+                usage=combined_usage,
+                usage_by_provider=combined_by_provider,
+            )
+
+        started = time.perf_counter()
+        filters = {
+            "as_of_date": as_of_date.isoformat() if as_of_date else None,
+            "history": _history_transcript(history) if history else None,
+            "provider": provider,
+        }
+        tenant_id = cache_tenant_id()
+        if self._response_cache is not None:
+            cached = await self._response_cache.get(
+                tenant_id=tenant_id, domain=source, question=question, filters=filters
+            )
+            if cached is not None and isinstance(cached.get("answer"), str):
+                log.info(
+                    "chat_cache_hit",
+                    elapsed_ms=_elapsed_ms(started),
+                    domain=source or "all",
+                )
+                data = cached.get("data")
+                tool_used = cached.get("tool_used")
+                cached_provider = cached.get("provider_used")
+                return ChatAnswer(
+                    answer=cached["answer"],
+                    tool_used=tool_used if isinstance(tool_used, str) else None,
+                    data=data if isinstance(data, dict) else None,
+                    presentation=str(cached.get("presentation") or "text"),
+                    provider_used=cached_provider if isinstance(cached_provider, str) else None,
+                )
         today = datetime.now(_KATHMANDU).date()
         effective_to = as_of_date or today
         allowed_tools = _SOURCE_TOOLS.get(source or "")
@@ -517,7 +1103,7 @@ class ChatService:
             )
         else:
             source_rule = "Active data source: all reporting tools are available."
-        intent_text = await self._complete(
+        intent_result = await self._complete_detailed(
             [
                 {
                     "role": "system",
@@ -529,16 +1115,73 @@ class ChatService:
                     ),
                 },
                 {"role": "user", "content": question},
-            ]
+            ],
+            provider,
         )
-        intent = parse_intent(intent_text)
+        intent = parse_intent(intent_result.content)
+        if intent.date_from is None and intent.date_to is None:
+            if date_range := _extract_date_range(question):
+                intent = replace(intent, date_from=date_range[0], date_to=date_range[1])
+        nepali_months, nepali_year = _nepali_month_hints(question)
+        hints = _question_hints(question)
+        dashboard_mode = bool(
+            re.search(
+                r"\b(dashboard|complete|full report|executive|management report|"
+                r"detailed report|drill)\b",
+                question.lower(),
+            )
+        )
+        has_filters = (
+            any(hints[key] for key in ("search", "source", "account_group", "account_type"))
+            or hints["min_daily_value"] is not None
+            or hints["max_daily_value"] is not None
+        )
+        needs_rows = (
+            source == "sales"
+            and hints["wants_rows"]
+            and (has_filters or bool(nepali_months) or dashboard_mode)
+        )
+        if has_filters or hints["top_n"] or needs_rows:
+            is_sales = source == "sales"
+            tool = intent.tool
+            if has_filters or needs_rows:
+                if is_sales and hints["wants_rows"]:
+                    tool = "query_sales_transactions"
+                elif intent.tool in {"query_account_transactions", "query_sales_transactions"}:
+                    tool = intent.tool
+                else:
+                    tool = (
+                        "query_sales_transactions" if is_sales else "query_account_transactions"
+                    )
+            intent = replace(
+                intent,
+                tool=tool,
+                search=intent.search or hints["search"],
+                account_group=intent.account_group or hints["account_group"],
+                account_type=intent.account_type or hints["account_type"],
+                source=intent.source or hints["source"],
+                top_n=hints["top_n"] or intent.top_n,
+                min_daily_value=(
+                    intent.min_daily_value
+                    if intent.min_daily_value is not None
+                    else hints["min_daily_value"]
+                ),
+                max_daily_value=(
+                    intent.max_daily_value
+                    if intent.max_daily_value is not None
+                    else hints["max_daily_value"]
+                ),
+            )
+        if nepali_months and intent.tool == "none":
+            # A Nepali month question is a sales question: never answer empty.
+            intent = replace(intent, tool="get_sales_summary")
         if intent.search and not intent.compare:
             # A named product/party needs the query tools, even if the model
             # picked a summary: summaries cannot answer entity questions.
             upgraded = {
                 "get_sales_summary": "query_sales_transactions",
                 "get_account_summary": "query_account_transactions",
-                "get_trial_balance": "query_account_transactions",
+                "get_trial_balance": "get_general_ledger",
             }.get(intent.tool)
             if upgraded:
                 intent = ChatIntent(
@@ -553,11 +1196,27 @@ class ChatService:
                     source=intent.source,
                     presentation=intent.presentation,
                 )
+        if (
+            intent.tool == "query_account_transactions"
+            and intent.search
+            and re.search(r"\b(ledger|khata|statement)\b", question, flags=re.IGNORECASE)
+        ):
+            # A ledger/statement question needs opening, running and closing
+            # balances, not just a sample of rows.
+            intent = ChatIntent(
+                tool="get_general_ledger",
+                date_from=intent.date_from,
+                date_to=intent.date_to,
+                top_n=intent.top_n,
+                focus=intent.focus,
+                search=intent.search,
+                presentation=intent.presentation,
+            )
         if intent.tool in ("none", "get_trial_balance"):
             entity = _extract_entity(question)
             if entity:
                 intent = ChatIntent(
-                    tool="query_account_transactions",
+                    tool="get_general_ledger",
                     date_from=intent.date_from,
                     date_to=intent.date_to,
                     top_n=intent.top_n,
@@ -578,10 +1237,17 @@ class ChatService:
         if intent.tool != "none":
             try:
                 if intent.tool == "get_sales_summary" and intent.compare:
-                    tool_data = await self._sales_comparison(intent)
+                    tool_data = await self._sales_comparison(
+                        intent, nepali_months=nepali_months, nepali_year=nepali_year
+                    )
                 elif intent.tool == "get_sales_summary":
                     result = await self._report_client.sales_summary(
-                        date_from=intent.date_from, date_to=intent.date_to, top_n=intent.top_n
+                        date_from=None if nepali_months else intent.date_from,
+                        date_to=None if nepali_months else intent.date_to,
+                        top_n=intent.top_n,
+                        nepali_month=nepali_months[0] if nepali_months else None,
+                        nepali_month_to=nepali_months[1] if len(nepali_months) > 1 else None,
+                        year=nepali_year,
                     )
                     tool_data = result.model_dump(mode="json")
                     if result.row_count == 0:
@@ -593,11 +1259,16 @@ class ChatService:
                             pass
                 elif intent.tool == "query_sales_transactions":
                     tool_data = await self._report_client.sales_query(
-                        date_from=intent.date_from,
-                        date_to=intent.date_to,
+                        date_from=None if nepali_months else intent.date_from,
+                        date_to=None if nepali_months else intent.date_to,
                         search=intent.search,
                         top_n=intent.top_n,
                         limit=20,
+                        nepali_month=nepali_months[0] if nepali_months else None,
+                        nepali_month_to=nepali_months[1] if len(nepali_months) > 1 else None,
+                        year=nepali_year,
+                        min_daily_value=intent.min_daily_value,
+                        max_daily_value=intent.max_daily_value,
                     )
                 elif intent.tool == "query_account_transactions":
                     tool_data = await self._report_client.account_query(
@@ -617,6 +1288,13 @@ class ChatService:
                         account_group=intent.account_group,
                         limit=100,
                     )
+                elif intent.tool == "get_general_ledger":
+                    tool_data = await self._report_client.general_ledger(
+                        ledger=intent.search or _extract_entity(question) or "",
+                        date_from=intent.date_from,
+                        date_to=intent.date_to,
+                        limit=200,
+                    )
                 else:
                     result = await self._report_client.account_summary(
                         date_from=intent.date_from, date_to=intent.date_to, top_n=intent.top_n
@@ -635,7 +1313,11 @@ class ChatService:
             try:
                 if source == "sales":
                     sales = await self._report_client.sales_summary(
-                        date_from=intent.date_from, date_to=intent.date_to, top_n=10
+                        date_from=intent.date_from,
+                        date_to=intent.date_to,
+                        top_n=10,
+                        nepali_month=nepali_months[0] if nepali_months else None,
+                        year=nepali_year,
                     )
                     tool_data = {"sales_summary": sales.model_dump(mode="json")}
                     tool_used = "get_sales_summary"
@@ -648,7 +1330,11 @@ class ChatService:
                 else:
                     sales, account = await asyncio.gather(
                         self._report_client.sales_summary(
-                            date_from=intent.date_from, date_to=intent.date_to, top_n=10
+                            date_from=intent.date_from,
+                            date_to=intent.date_to,
+                            top_n=10,
+                            nepali_month=nepali_months[0] if nepali_months else None,
+                            year=nepali_year,
                         ),
                         self._report_client.account_summary(
                             date_from=intent.date_from, date_to=intent.date_to, top_n=10
@@ -664,7 +1350,31 @@ class ChatService:
             except ReportingUnavailableError:
                 tool_error = "reporting service unavailable"
 
-        answer_text = await self._complete(
+        if isinstance(tool_data, dict):
+            # The renderer uses this to show a complete dashboard only when
+            # one was requested.
+            tool_data["response_mode"] = "dashboard" if dashboard_mode else "focused"
+        llm_payload = tool_data
+        if isinstance(tool_data, dict) and tool_data.get("nepali_monthly"):
+            # Never let the model mix Gregorian YYYY-MM months into a Nepali
+            # month report (it caused phantom months like "Magh").
+            llm_payload = {key: value for key, value in tool_data.items() if key != "monthly"}
+        log.info(
+            "chat_report",
+            domain=source or "all",
+            tool=tool_used,
+            date_from=intent.date_from.isoformat() if intent.date_from else None,
+            date_to=intent.date_to.isoformat() if intent.date_to else None,
+            search=intent.search,
+            source_filter=intent.source,
+            account_group=intent.account_group,
+            account_type=intent.account_type,
+            row_count=(tool_data or {}).get("row_count"),
+            tool_error=tool_error,
+            elapsed_ms=_elapsed_ms(started),
+            question=question if get_settings().environment == "development" else None,
+        )
+        answer_result = await self._complete_detailed(
             [
                 {"role": "system", "content": _ANSWER_PROMPT},
                 {
@@ -677,19 +1387,53 @@ class ChatService:
                             "presentation": intent.presentation,
                             "tool_used": tool_used,
                             "tool_error": tool_error,
-                            "tool_result": tool_data,
+                            "tool_result": _compact_for_llm(llm_payload),
                         },
                         ensure_ascii=False,
                     ),
                 },
-            ]
+            ],
+            provider,
         )
-        return ChatAnswer(
-            answer=answer_text.strip(),
+        # Token usage: intent extraction + final answer, per provider.
+        usage = ChatUsage()
+        usage_by_provider: dict[str, ChatUsage] = {}
+        for completion in (intent_result, answer_result):
+            usage.add(completion.usage)
+            if completion.provider_name:
+                bucket = usage_by_provider.setdefault(
+                    completion.provider_name, ChatUsage()
+                )
+                bucket.add(completion.usage)
+        result = ChatAnswer(
+            answer=answer_result.content.strip(),
             tool_used=tool_used,
             data=tool_data,
             presentation=intent.presentation,
+            provider_used=answer_result.provider_name,
+            usage=usage,
+            usage_by_provider=usage_by_provider,
         )
+        if self._response_cache is not None:
+            await self._response_cache.set(
+                tenant_id=tenant_id,
+                domain=source,
+                question=question,
+                filters=filters,
+                response={
+                    "answer": result.answer,
+                    "tool_used": result.tool_used,
+                    "data": result.data,
+                    "presentation": result.presentation,
+                    "provider_used": result.provider_used,
+                    "usage": asdict(result.usage),
+                    "usage_by_provider": {
+                        name: asdict(item) for name, item in result.usage_by_provider.items()
+                    },
+                },
+            )
+        log.info("chat_cache_miss", elapsed_ms=_elapsed_ms(started), domain=source or "all")
+        return result
 
 
 @lru_cache

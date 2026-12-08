@@ -3,10 +3,17 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from app.services.chat import ChatService, get_chat_service
+from app.services.chat import (
+    ChatNotConfiguredError,
+    ChatProviderError,
+    ChatService,
+    ProviderConfig,
+    get_chat_service,
+)
 from app.services.mcp_reports import AccountSummaryResponse, SalesSummaryResponse
 
 NOW = datetime.now(UTC)
@@ -33,6 +40,15 @@ class FakeReportClient:
             "total_debit_balances": 750.0,
             "total_credit_balances": 500.0,
             "entries": [],
+        }
+
+    async def general_ledger(self, **kwargs: Any) -> dict[str, Any]:
+        self.account_calls.append({"general_ledger": kwargs})
+        return {
+            "matched_accounts": 1,
+            "accounts": [{"ledger": kwargs.get("ledger"), "entries": []}],
+            "missing_fields": ["narration"],
+            "source_check": {"balanced": True},
         }
 
     async def account_summary(self, **kwargs: Any) -> AccountSummaryResponse:
@@ -241,7 +257,7 @@ def test_chat_trial_balance_with_table_presentation() -> None:
     assert any("trial_balance" in call for call in fake.account_calls)
 
 
-def test_chat_named_ledger_falls_back_to_query_tool() -> None:
+def test_chat_named_ledger_falls_back_to_general_ledger() -> None:
     fake = FakeReportClient()
     service = _chat_service(
         '{"tool":"none","date_from":null,"date_to":null,"top_n":5,"focus":"ledger"}',
@@ -252,8 +268,8 @@ def test_chat_named_ledger_falls_back_to_query_tool() -> None:
     _result = asyncio.run(service.answer("make me a ledger of Gopal Raj Khaniya - Admin Staff"))
     _answer, tool_used = _result.answer, _result.tool_used
 
-    assert tool_used == "query_account_transactions"
-    assert fake.account_calls[0]["search"] == "Gopal Raj Khaniya - Admin Staff"
+    assert tool_used == "get_general_ledger"
+    assert fake.account_calls[0]["general_ledger"]["ledger"] == "Gopal Raj Khaniya - Admin Staff"
 
 
 def test_chat_data_question_falls_back_to_both_summaries() -> None:
@@ -367,12 +383,12 @@ def test_follow_up_history_is_included_in_intent_prompt() -> None:
     assert "Assistant: Here is the monthly sales register" in intent_system
 
 
-def test_chat_trial_balance_of_named_ledger_routes_to_query_tool() -> None:
+def test_chat_trial_balance_of_named_ledger_routes_to_general_ledger() -> None:
     fake = FakeReportClient()
     service = _chat_service(
         '{"tool":"get_trial_balance","date_from":null,"date_to":null,'
         '"top_n":5,"focus":"trial balance of Ajanta Lights"}',
-        "Ajanta Lights ka trial balance.",
+        "Ajanta Lights ka general ledger.",
         fake,
     )
 
@@ -380,8 +396,10 @@ def test_chat_trial_balance_of_named_ledger_routes_to_query_tool() -> None:
         service.answer("show trial balance of Ajanta Lights and Electric Center - Biratnagar")
     )
 
-    assert _result.tool_used == "query_account_transactions"
-    assert fake.account_calls[0]["search"] == "Ajanta Lights and Electric Center - Biratnagar"
+    assert _result.tool_used == "get_general_ledger"
+    assert fake.account_calls[0]["general_ledger"]["ledger"] == (
+        "Ajanta Lights and Electric Center - Biratnagar"
+    )
 
 
 def test_chat_source_mode_blocks_tools_from_the_other_api() -> None:
@@ -402,6 +420,63 @@ def test_chat_source_mode_blocks_tools_from_the_other_api() -> None:
     assert fake.sales_calls
 
 
+def test_chat_sales_domain_keeps_sales_tools_for_voucher_style_questions() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"none","date_from":null,"date_to":null,"top_n":5,"focus":"voucher"}',
+        "Voucher dekhaudaichu.",
+        fake,
+    )
+
+    asyncio.run(service.answer("show transactions for KTM/0105/82-83", source="sales"))
+
+    assert fake.sales_calls
+    assert fake.account_calls == []
+
+
+def test_compact_for_llm_trims_large_lists() -> None:
+    from app.services.chat import _compact_for_llm
+
+    compact = _compact_for_llm(
+        {"products": [{"value": index} for index in range(100)], "total_value": 5.0}
+    )
+
+    assert compact["total_value"] == 5.0
+    assert len(compact["products"]) == 13  # 12 items + a "… more" marker
+    assert str(compact["products"][-1]).startswith("…")
+
+
+def test_chat_top_n_hint_is_forwarded() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"get_sales_summary","date_from":null,"date_to":null,'
+        '"top_n":5,"focus":"top products"}',
+        "Top products.",
+        fake,
+    )
+
+    asyncio.run(service.answer("top 10 products in Shrawan 2025", source="sales"))
+
+    assert fake.sales_calls[0]["top_n"] == 10
+    assert fake.sales_calls[0]["nepali_month"] == "Shrawan"
+    assert fake.sales_calls[0]["year"] == 2025
+
+
+def test_multi_question_messages_are_split() -> None:
+    from app.services.chat import _split_questions
+
+    assert _split_questions("Show monthly sales") == ["Show monthly sales"]
+    assert _split_questions("What is the total sales? And how many units?") == [
+        "What is the total sales?",
+        "And how many units?",
+    ]
+    assert _split_questions("1. Show sales\n2. Show quantity\n3. Show groups") == [
+        "Show sales",
+        "Show quantity",
+        "Show groups",
+    ]
+
+
 def test_history_transcript_is_limited_and_truncated() -> None:
     from app.services.chat import ChatTurn, _history_transcript
 
@@ -415,6 +490,137 @@ def test_history_transcript_is_limited_and_truncated() -> None:
     long = _history_transcript([ChatTurn(role="assistant", content="x" * 2000)])
     assert long.endswith("…")
     assert len(long) < 700
+
+
+def _fallback_transport(
+    primary_status: int, attempts: list[str], fallback_status: int = 200
+) -> httpx.MockTransport:
+    import json
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        model = body["model"]
+        attempts.append(model)
+        if model == "primary-model":
+            return httpx.Response(primary_status, json={"error": "primary unavailable"})
+        if fallback_status != 200:
+            return httpx.Response(fallback_status, json={"error": "fallback unavailable"})
+        system = body["messages"][0]["content"]
+        if system.startswith("You extract intent"):
+            content = '{"tool":"none","focus":"greeting"}'
+        else:
+            content = "Hello from fallback."
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def _fallback_service(primary_status: int, attempts: list[str], fallback_status: int = 200):
+    return ChatService(
+        providers=[
+            ProviderConfig(
+                "https://primary.example/v1", "primary-key", "primary-model", name="openrouter"
+            ),
+            ProviderConfig(
+                "http://localhost:11434/v1", "ollama", "fallback-model", name="ollama"
+            ),
+        ],
+        report_client=FakeReportClient(),
+        transport=_fallback_transport(primary_status, attempts, fallback_status),
+    )
+
+
+def test_exhausted_primary_switches_to_fallback_and_stays_demoted() -> None:
+    attempts: list[str] = []
+    service = _fallback_service(402, attempts)
+
+    result = asyncio.run(service.answer("hi"))
+
+    assert result.answer == "Hello from fallback."
+    # 402 demotes the primary: intent tries it once, the answer call goes
+    # straight to the fallback instead of paying another failed request.
+    assert attempts.count("primary-model") == 1
+    assert attempts.count("fallback-model") == 2
+
+
+def test_transient_primary_failure_falls_back_without_demotion() -> None:
+    attempts: list[str] = []
+    service = _fallback_service(500, attempts)
+
+    result = asyncio.run(service.answer("hi"))
+
+    assert result.answer == "Hello from fallback."
+    # 500 is transient: each completion still tries the primary first.
+    assert attempts.count("primary-model") == 2
+    assert attempts.count("fallback-model") == 2
+
+
+def test_all_providers_exhausted_raises_provider_error() -> None:
+    attempts: list[str] = []
+    service = _fallback_service(402, attempts, fallback_status=429)
+
+    with pytest.raises(ChatProviderError):
+        asyncio.run(service.answer("hi"))
+
+
+def test_provider_tab_selects_only_that_provider_and_reports_usage() -> None:
+    attempts: list[str] = []
+    service = _fallback_service(402, attempts)
+
+    result = asyncio.run(service.answer("hi", provider="ollama"))
+
+    assert result.answer == "Hello from fallback."
+    assert result.provider_used == "ollama"
+    assert attempts.count("primary-model") == 0
+    assert attempts.count("fallback-model") == 2
+    # Usage sums both completions (intent + answer): 15 + 15.
+    assert result.usage.total_tokens == 30
+    assert result.usage.prompt_tokens == 20
+    assert result.usage.completion_tokens == 10
+    assert result.usage_by_provider["ollama"].total_tokens == 30
+
+
+def test_provider_tab_does_not_fallback_when_selected_provider_is_exhausted() -> None:
+    attempts: list[str] = []
+    service = _fallback_service(402, attempts)
+
+    with pytest.raises(ChatProviderError):
+        asyncio.run(service.answer("hi", provider="openrouter"))
+
+    assert attempts.count("primary-model") == 1
+    assert attempts.count("fallback-model") == 0
+
+
+def test_unconfigured_provider_tab_raises_not_configured() -> None:
+    attempts: list[str] = []
+    service = _fallback_service(200, attempts)
+
+    with pytest.raises(ChatNotConfiguredError):
+        asyncio.run(service.answer("hi", provider="openai"))
+
+
+def test_chat_endpoint_provider_tab_returns_provider_and_usage() -> None:
+    attempts: list[str] = []
+    service = _fallback_service(402, attempts)
+    app = create_app()
+    app.dependency_overrides[get_chat_service] = lambda: service
+
+    with TestClient(app) as client:
+        response = client.post("/api/v1/chat", json={"message": "hi", "provider": "ollama"})
+        bogus = client.post("/api/v1/chat", json={"message": "hi", "provider": "bogus"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["provider_used"] == "ollama"
+    assert body["usage"]["total_tokens"] == 30
+    assert body["usage_by_provider"]["ollama"]["prompt_tokens"] == 20
+    assert bogus.status_code == 422
 
 
 def test_login_accepts_dummy_dev_credentials() -> None:

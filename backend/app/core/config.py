@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     database_url_sync: str = "postgresql+psycopg://ai_chatbot:ai_chatbot@localhost:5432/ai_chatbot"
     redis_url: str = "redis://localhost:6379/0"
     report_cache_ttl_seconds: int = Field(default=300, ge=1)
+    # Complete chat responses (LLM + MCP output) are cached separately.
+    chat_cache_ttl_seconds: int = Field(default=600, ge=1)
     # The MCP middleware server owns the accounting API URLs (they are read
     # from this process's env there); the backend only needs its address.
     mcp_server_url: str = "http://127.0.0.1:8001/mcp"
