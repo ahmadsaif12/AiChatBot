@@ -438,25 +438,65 @@ def _elapsed_ms(started: float) -> float:
 
 
 _LLM_LIST_LIMIT = 12
+# Serialized tool-result budget for the answer prompt. Full sales
+# summaries serialize to 6-12k tokens, which a local Ollama model
+# (4k context) truncates or fails on while a cloud model answers fine;
+# the system prompt already takes ~1.1k of the local window.
+_LLM_PAYLOAD_MAX_CHARS = 8000
+_LLM_PRIORITY_LIST_KEYS = frozenset({"nepali_monthly", "nepali_monthly_ranking"})
 
 
-def _compact_for_llm(value: Any, depth: int = 0) -> Any:
+def _compact_for_llm(value: Any, depth: int = 0, list_limit: int = _LLM_LIST_LIMIT) -> Any:
     """Trim huge tool results before they are sent to the model.
 
     The complete result is still returned to the frontend; the model only
     needs summary fields and a few rows to explain them, and the local model
-    has a small context window.
+    has a small context window. Ranking lists keep their full length.
     """
     if depth > 4:
         return "…"
     if isinstance(value, dict):
-        return {key: _compact_for_llm(item, depth + 1) for key, item in value.items()}
+        return {
+            key: _compact_for_llm(
+                item,
+                depth + 1,
+                _LLM_LIST_LIMIT if key in _LLM_PRIORITY_LIST_KEYS else list_limit,
+            )
+            for key, item in value.items()
+        }
     if isinstance(value, list):
-        trimmed = [_compact_for_llm(item, depth + 1) for item in value[:_LLM_LIST_LIMIT]]
-        if len(value) > _LLM_LIST_LIMIT:
-            trimmed.append(f"… {len(value) - _LLM_LIST_LIMIT} more")
+        trimmed = [_compact_for_llm(item, depth + 1, list_limit) for item in value[:list_limit]]
+        if len(value) > list_limit:
+            trimmed.append(f"… {len(value) - list_limit} more")
         return trimmed
+    if isinstance(value, str) and len(value) > 300:
+        return value[:300].rstrip() + "…"
     return value
+
+
+def _fit_llm_payload(value: Any) -> Any:
+    """Bound a tool result so the answer prompt fits a local 4k context.
+
+    The full result is still returned to the frontend; this only bounds
+    what the model sees. Other lists shrink first, then the bulkiest
+    auxiliary lists are dropped; totals and rankings are preserved.
+    """
+    compact = _compact_for_llm(value)
+    if not isinstance(compact, dict):
+        return compact
+    if len(json.dumps(compact, ensure_ascii=False)) <= _LLM_PAYLOAD_MAX_CHARS:
+        return compact
+    compact = _compact_for_llm(compact, list_limit=4)
+    while len(json.dumps(compact, ensure_ascii=False)) > _LLM_PAYLOAD_MAX_CHARS:
+        droppable = [
+            (len(json.dumps(item, ensure_ascii=False)), key)
+            for key, item in compact.items()
+            if isinstance(item, list) and key not in _LLM_PRIORITY_LIST_KEYS
+        ]
+        if not droppable:
+            break
+        del compact[max(droppable)[1]]
+    return compact
 
 
 def _parse_date(value: Any) -> date | None:
@@ -691,6 +731,9 @@ class ProviderConfig:
     model: str
     # Stable id the UI tab sends: "openrouter", "ollama" (local) or "openai".
     name: str = ""
+    # Per-provider completion timeout override; None uses the service
+    # timeout (with a longer floor for local Ollama, see _timeout_for).
+    timeout_seconds: float | None = None
 
 
 def _provider_name_for(base_url: str) -> str:
@@ -702,20 +745,45 @@ def _provider_name_for(base_url: str) -> str:
     return "openai"
 
 
+def _is_local_ollama_url(base_url: str) -> bool:
+    """True for a real local Ollama endpoint (its default port 11434)."""
+    return "11434" in base_url.lower()
+
+
 # HTTP statuses meaning "this provider cannot serve until its key, credits
 # or quota changes" — demote it and switch to the next provider.
 _PROVIDER_EXHAUSTED_STATUSES = frozenset({401, 402, 403, 429})
 # How long an exhausted provider stays demoted before it is retried (so
 # topping up credits takes effect without a process restart).
 _PROVIDER_COOLDOWN_SECONDS = 300.0
+# Local Ollama on CPU prefills the large intent/answer prompts and
+# generates at roughly 10 tokens/s, so a single completion legitimately
+# takes far longer than a cloud call. Never cut a local provider off at
+# the cloud-oriented timeout: that surfaced as a bare 502 ("AI chat
+# service unavailable") while OpenRouter answered the same question in
+# seconds.
+_LOCAL_PROVIDER_MIN_TIMEOUT_SECONDS = 180.0
+# Per-step output caps. Intent JSON is a few short fields; the final
+# answer is brief by design. Tighter caps also bound how long a local
+# generation can occupy Ollama's single slot ahead of the next request.
+_INTENT_MAX_TOKENS = 256
+_ANSWER_MAX_TOKENS = 512
+# Context window requested from local Ollama (see _complete_via_ollama).
+_OLLAMA_NUM_CTX = 8192
 
 
 class _ProviderAttemptError(RuntimeError):
     """One provider attempt failed; carries its HTTP status when known."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self, message: str, *, status_code: int | None = None, error_type: str | None = None
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        # httpx exception class name (e.g. "ReadTimeout") when the failure
+        # was transport-level rather than an HTTP status, so logs can tell
+        # timeouts, refused connections and protocol errors apart.
+        self.error_type = error_type
 
 
 class ChatService:
@@ -762,6 +830,11 @@ class ChatService:
         self._model = primary.model if primary else provider_model
         # Monotonic deadline per provider index; 0 = not demoted.
         self._exhausted_until: list[float] = [0.0] * len(self._providers)
+        # Serializes calls to the local Ollama endpoint, which serves one
+        # generation at a time: without this, concurrent chats pile up in
+        # Ollama's queue and the queued ones time out mid-generation.
+        # Created lazily per running loop (see _local_lock).
+        self._local_lock: tuple[asyncio.AbstractEventLoop, asyncio.Lock] | None = None
         self._report_client = report_client
         self._timeout_seconds = timeout_seconds
         self._transport = transport
@@ -832,14 +905,38 @@ class ChatService:
         # Every provider demoted: retry anyway rather than fail fast.
         return available or list(range(len(self._providers)))
 
+    def _timeout_for(self, provider: ProviderConfig) -> float:
+        """Effective completion timeout for one provider.
+
+        An explicit per-provider value wins. Local Ollama gets at least
+        ``_LOCAL_PROVIDER_MIN_TIMEOUT_SECONDS`` because CPU prefill of the
+        intent/answer prompts plus generation at ~10 tok/s routinely
+        exceeds the cloud-oriented service timeout.
+        """
+        if provider.timeout_seconds is not None:
+            return provider.timeout_seconds
+        if _is_local_ollama_url(provider.base_url) or provider.name == "ollama":
+            return max(self._timeout_seconds, _LOCAL_PROVIDER_MIN_TIMEOUT_SECONDS)
+        return self._timeout_seconds
+
+    def _get_local_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._local_lock is None or self._local_lock[0] is not loop:
+            self._local_lock = (loop, asyncio.Lock())
+        return self._local_lock[1]
+
     async def _complete(
-        self, messages: list[dict[str, str]], provider: str | None = None
+        self, messages: list[dict[str, str]], provider: str | None = None, max_tokens: int = 1000
     ) -> str:
-        result = await self._complete_detailed(messages, provider)
+        result = await self._complete_detailed(messages, provider, max_tokens=max_tokens)
         return result.content
 
     async def _complete_detailed(
-        self, messages: list[dict[str, str]], provider: str | None = None
+        self,
+        messages: list[dict[str, str]],
+        provider: str | None = None,
+        *,
+        max_tokens: int = 1000,
     ) -> _CompletionResult:
         """Try providers until one answers; return content, provider and usage.
 
@@ -854,8 +951,9 @@ class ChatService:
         last_error: _ProviderAttemptError | None = None
         for index in indexes:
             current = self._providers[index]
+            attempt_started = time.perf_counter()
             try:
-                return await self._complete_via(current, messages)
+                return await self._complete_via(current, messages, max_tokens=max_tokens)
             except _ProviderAttemptError as exc:
                 last_error = exc
                 if exc.status_code in _PROVIDER_EXHAUSTED_STATUSES:
@@ -866,6 +964,8 @@ class ChatService:
                         provider_name=current.name,
                         model=current.model,
                         status=exc.status_code,
+                        error_type=exc.error_type,
+                        elapsed_ms=_elapsed_ms(attempt_started),
                         cooldown_seconds=_PROVIDER_COOLDOWN_SECONDS,
                         has_fallback=len(indexes) > 1,
                     )
@@ -876,18 +976,99 @@ class ChatService:
                         provider_name=current.name,
                         model=current.model,
                         status=exc.status_code,
+                        error_type=exc.error_type,
+                        elapsed_ms=_elapsed_ms(attempt_started),
                     )
         raise ChatProviderError("AI provider request failed") from last_error
 
     async def _complete_via(
-        self, provider: ProviderConfig, messages: list[dict[str, str]]
+        self, provider: ProviderConfig, messages: list[dict[str, str]], max_tokens: int = 1000
+    ) -> _CompletionResult:
+        if _is_local_ollama_url(provider.base_url):
+            # Native Ollama API, serialized: the OpenAI-compatible endpoint
+            # ignores `options` (num_ctx stayed at Ollama's 4096 default,
+            # truncating the large answer prompts) and provides no
+            # keep_alive, so the model unloaded between questions and cold
+            # prefill made later calls exceed the timeout. One local
+            # generation at a time also stops concurrent chats from
+            # queueing inside Ollama and timing out mid-generation.
+            async with self._get_local_lock():
+                return await self._complete_via_ollama(provider, messages, max_tokens)
+        return await self._complete_via_openai(provider, messages, max_tokens)
+
+    async def _complete_via_ollama(
+        self, provider: ProviderConfig, messages: list[dict[str, str]], max_tokens: int
+    ) -> _CompletionResult:
+        headers = {"Content-Type": "application/json"}
+        if provider.api_key:
+            headers["Authorization"] = f"Bearer {provider.api_key}"
+        # Configured base URL is the OpenAI one (…/v1); native API is rooted.
+        root = provider.base_url[:-3] if provider.base_url.endswith("/v1") else provider.base_url
+        payload: dict[str, Any] = {
+            "model": provider.model,
+            "messages": messages,
+            "stream": False,
+            # Keep the model loaded between questions instead of paying a
+            # multi-second cold load (and full prompt prefill) every time.
+            "keep_alive": "30m",
+            "options": {
+                "temperature": 0,
+                "num_ctx": _OLLAMA_NUM_CTX,
+                "num_predict": max_tokens,
+            },
+        }
+        try:
+            async with httpx.AsyncClient(
+                timeout=self._timeout_for(provider), transport=self._transport
+            ) as client:
+                response = await client.post(
+                    f"{root}/api/chat", headers=headers, json=payload
+                )
+        except httpx.HTTPError as exc:
+            raise _ProviderAttemptError(
+                "AI provider request failed", error_type=type(exc).__name__
+            ) from exc
+        if response.status_code != 200:
+            log.warning(
+                "chat_provider_http_error",
+                status=response.status_code,
+                provider=provider.base_url,
+                model=provider.model,
+            )
+            raise _ProviderAttemptError(
+                "AI provider returned an error", status_code=response.status_code
+            )
+        try:
+            payload_data = response.json()
+            content = payload_data["message"]["content"]
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise _ProviderAttemptError(
+                "AI provider returned invalid data", error_type="InvalidResponse"
+            ) from exc
+        if not isinstance(content, str) or not content.strip():
+            raise _ProviderAttemptError(
+                "AI provider returned empty content", error_type="EmptyContent"
+            )
+        usage = ChatUsage(
+            prompt_tokens=int(payload_data.get("prompt_eval_count") or 0),
+            completion_tokens=int(payload_data.get("eval_count") or 0),
+        )
+        usage.total_tokens = usage.prompt_tokens + usage.completion_tokens
+        return _CompletionResult(
+            content=content,
+            provider_name=provider.name or None,
+            usage=usage,
+        )
+
+    async def _complete_via_openai(
+        self, provider: ProviderConfig, messages: list[dict[str, str]], max_tokens: int = 1000
     ) -> _CompletionResult:
         headers = {"Content-Type": "application/json"}
         if provider.api_key:
             headers["Authorization"] = f"Bearer {provider.api_key}"
         try:
             async with httpx.AsyncClient(
-                timeout=self._timeout_seconds, transport=self._transport
+                timeout=self._timeout_for(provider), transport=self._transport
             ) as client:
                 payload: dict[str, Any] = {
                     "model": provider.model,
@@ -897,18 +1078,21 @@ class ChatService:
                     # budgets for the model's worst-case output and rejects
                     # free-tier/low-credit keys with HTTP 402 even for a
                     # one-word reply. Answers here are brief by design.
-                    "max_tokens": 1000,
+                    # Callers pass a tighter cap per step (intent JSON
+                    # needs far less than the final answer), which also
+                    # bounds how long a stuck local generation can queue
+                    # in Ollama ahead of the next request.
+                    "max_tokens": max_tokens,
                 }
-                if "11434" in provider.base_url:
-                    # Local Ollama defaults to a small context window.
-                    payload["options"] = {"num_ctx": 8192}
                 response = await client.post(
                     f"{provider.base_url}/chat/completions",
                     headers=headers,
                     json=payload,
                 )
         except httpx.HTTPError as exc:
-            raise _ProviderAttemptError("AI provider request failed") from exc
+            raise _ProviderAttemptError(
+                "AI provider request failed", error_type=type(exc).__name__
+            ) from exc
         if response.status_code != 200:
             log.warning(
                 "chat_provider_http_error",
@@ -923,9 +1107,13 @@ class ChatService:
             payload_data = response.json()
             content = payload_data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise _ProviderAttemptError("AI provider returned invalid data") from exc
+            raise _ProviderAttemptError(
+                "AI provider returned invalid data", error_type="InvalidResponse"
+            ) from exc
         if not isinstance(content, str) or not content.strip():
-            raise _ProviderAttemptError("AI provider returned empty content")
+            raise _ProviderAttemptError(
+                "AI provider returned empty content", error_type="EmptyContent"
+            )
         return _CompletionResult(
             content=content,
             provider_name=provider.name or None,
@@ -1159,11 +1347,17 @@ class ChatService:
                 {"role": "user", "content": question},
             ],
             provider,
+            max_tokens=_INTENT_MAX_TOKENS,
         )
         intent = parse_intent(intent_result.content)
-        if intent.date_from is None and intent.date_to is None:
-            if date_range := _extract_date_range(question):
-                intent = replace(intent, date_from=date_range[0], date_to=date_range[1])
+        if not intent.compare and (date_range := _extract_date_range(question)):
+            # Explicit dates in the text ("1 August 2025", "July 2025") are
+            # unambiguous: prefer them over whatever range a small local
+            # model guessed (Ollama commonly guesses the current year),
+            # so every provider answers for the same period. Relative
+            # phrases ("last month") yield no explicit range and keep
+            # the model's dates; comparisons keep their two periods.
+            intent = replace(intent, date_from=date_range[0], date_to=date_range[1])
         nepali_months, nepali_year = _nepali_month_hints(question)
         hints = _question_hints(question)
         dashboard_mode = bool(
@@ -1448,13 +1642,14 @@ class ChatService:
                             "presentation": intent.presentation,
                             "tool_used": tool_used,
                             "tool_error": tool_error,
-                            "tool_result": _compact_for_llm(llm_payload),
+                            "tool_result": _fit_llm_payload(llm_payload),
                         },
                         ensure_ascii=False,
                     ),
                 },
             ],
             provider,
+            max_tokens=_ANSWER_MAX_TOKENS,
         )
         # Token usage: intent extraction + final answer, per provider.
         usage = ChatUsage()

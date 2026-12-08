@@ -8,6 +8,7 @@ report figures. It holds no database, browser credential, AI provider key,
 shell, or code-execution capability.
 """
 
+import logging
 import os
 from datetime import datetime
 from typing import Any, Literal
@@ -26,6 +27,27 @@ from app.accounting import (
 from app.nepali_calendar import NepaliDateError, ad_to_bs, bs_to_ad
 
 DOMAIN = os.getenv("MCP_DOMAIN", "").strip().lower()
+
+
+class _StandaloneSseCloseFilter(logging.Filter):
+    """Drop the MCP SDK's traceback for a normally-closed session.
+
+    The backend opens a short-lived streamable-HTTP session per tool
+    call and closes it right after the result arrives. Closing tears
+    down the server's standalone SSE stream, and the SDK logs that as
+    ``Error in standalone SSE writer`` with a ClosedResourceError
+    traceback. The tool call itself already succeeded (HTTP 200), so
+    this specific record is pure noise; anything else still logs.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not record.getMessage().startswith("Error in standalone SSE writer"):
+            return True
+        exc = record.exc_info[1] if record.exc_info else None
+        return exc is not None and type(exc).__name__ != "ClosedResourceError"
+
+
+logging.getLogger("mcp.server.streamable_http").addFilter(_StandaloneSseCloseFilter())
 
 mcp = FastMCP(
     f"AI Chatbot Reporting Tools ({DOMAIN or 'all'})",

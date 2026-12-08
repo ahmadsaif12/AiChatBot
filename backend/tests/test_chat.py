@@ -12,6 +12,7 @@ from app.services.chat import (
     ChatProviderError,
     ChatService,
     ProviderConfig,
+    _ProviderAttemptError,
     get_chat_service,
 )
 from app.services.mcp_reports import AccountSummaryResponse, SalesSummaryResponse
@@ -446,6 +447,39 @@ def test_compact_for_llm_trims_large_lists() -> None:
     assert str(compact["products"][-1]).startswith("…")
 
 
+def test_fit_llm_payload_bounds_size_and_keeps_rankings() -> None:
+    import json
+
+    from app.services.chat import _fit_llm_payload
+
+    # A full sales summary serializes to many thousands of tokens; sent
+    # as-is it overflows a local model's 4k context (Ollama truncates /
+    # fails) while a cloud model answers fine. The fitted payload must
+    # be bounded for every provider, with totals and rankings intact.
+    big = {
+        "total_value": 12345.0,
+        "row_count": 999,
+        "daily": [
+            {"date": "2025-08-01", "value": float(i), "narration": "x" * 400} for i in range(30)
+        ],
+        "products": [
+            {"name": f"Product {i}", "value": float(i * 100), "description": "y" * 500}
+            for i in range(50)
+        ],
+        "nepali_monthly_ranking": [
+            {"month": f"M{i}", "month_label": f"Month {i} 2082", "value": float(i)}
+            for i in range(12)
+        ],
+    }
+
+    fitted = _fit_llm_payload(big)
+
+    assert len(json.dumps(fitted, ensure_ascii=False)) <= 8000
+    assert fitted["total_value"] == 12345.0
+    assert len(fitted["nepali_monthly_ranking"]) == 12
+    assert len(fitted["daily"]) < len(big["daily"])
+
+
 def test_chat_top_n_hint_is_forwarded() -> None:
     fake = FakeReportClient()
     service = _chat_service(
@@ -516,6 +550,141 @@ def test_chat_shrawn_typo_reaches_mcp_as_shrawan() -> None:
     assert fake.sales_calls[0]["nepali_month"] == "Shrawan"
 
 
+def test_chat_explicit_dates_override_model_guess() -> None:
+    # A small local model commonly guesses the current year for an
+    # explicit past period. Dates written in the question itself are
+    # unambiguous, so they win over the model's range on every provider.
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"get_sales_summary","date_from":"2026-07-01",'
+        '"date_to":"2026-07-31","top_n":5,"focus":"total sales in July 2025"}',
+        "July 2025 sales are NPR 140.",
+        fake,
+    )
+
+    asyncio.run(service.answer("total sales in July 2025", source="sales"))
+
+    assert fake.sales_calls[0]["date_from"].isoformat() == "2025-07-01"
+    assert fake.sales_calls[0]["date_to"].isoformat() == "2025-07-31"
+
+
+def test_chat_steps_use_tight_token_caps() -> None:
+    # Intent JSON needs far fewer tokens than the final answer. Tight
+    # per-step caps keep a stuck local generation from queueing in
+    # Ollama ahead of the next request.
+    fake = FakeReportClient()
+    capture: list = []
+    service = _chat_service(
+        '{"tool":"get_sales_summary","date_from":null,"date_to":null,'
+        '"top_n":5,"focus":"total sales"}',
+        "Total sales are NPR 240.",
+        fake,
+        capture,
+    )
+
+    asyncio.run(service.answer("total sales", source="sales"))
+
+    assert [body["max_tokens"] for body in capture] == [256, 512]
+
+
+def _read_timeout(extensions: dict) -> float:
+    timeout = extensions.get("timeout")
+    read = timeout.get("read") if isinstance(timeout, dict) else getattr(timeout, "read", None)
+    return float(getattr(read, "read", read))
+
+
+def test_local_ollama_uses_native_api_with_long_timeout() -> None:
+    # Ollama's OpenAI-compatible endpoint ignores `options`, so num_ctx
+    # stayed at the 4096 default and the model unloaded between calls;
+    # slow CPU prefill+generation then exceeded the cloud timeout and
+    # surfaced as "AI chat service unavailable". Local Ollama must go
+    # through the native /api/chat endpoint with the long timeout floor.
+    import json
+
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.read())
+        seen.append(
+            {
+                "path": request.url.path,
+                "body": body,
+                "read_timeout": _read_timeout(request.extensions),
+            }
+        )
+        system = body["messages"][0]["content"]
+        content = (
+            '{"tool":"none","focus":"greeting"}'
+            if system.startswith("You extract intent")
+            else "Hello from local Ollama."
+        )
+        return httpx.Response(
+            200,
+            json={"message": {"content": content}, "prompt_eval_count": 10, "eval_count": 5},
+        )
+
+    service = ChatService(
+        providers=[
+            ProviderConfig(
+                "http://localhost:11434/v1", "ollama", "qwen2.5:7b", name="ollama"
+            )
+        ],
+        report_client=FakeReportClient(),  # type: ignore[arg-type]
+        timeout_seconds=5.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    result = asyncio.run(service.answer("hi", provider="ollama"))
+
+    assert result.answer == "Hello from local Ollama."
+    assert result.provider_used == "ollama"
+    assert [call["path"] for call in seen] == ["/api/chat", "/api/chat"]
+    assert [call["body"]["options"]["num_predict"] for call in seen] == [256, 512]
+    assert all(call["body"]["options"]["num_ctx"] == 8192 for call in seen)
+    assert all(call["body"]["keep_alive"] == "30m" for call in seen)
+    # 5s service timeout must not cut off slow local generation.
+    assert all(call["read_timeout"] >= 180 for call in seen)
+
+
+def test_provider_timeout_selection() -> None:
+    service = _chat_service("{}", "ok", FakeReportClient())
+    cloud = service._providers[0]
+    assert service._timeout_for(cloud) == service._timeout_seconds
+
+    local = ProviderConfig("http://127.0.0.1:11434/v1", "ollama", "qwen2.5:7b", name="ollama")
+    assert service._timeout_for(local) >= 180
+
+    explicit = ProviderConfig(
+        "http://localhost:11434/v1", "ollama", "qwen2.5:7b", name="ollama", timeout_seconds=42.0
+    )
+    assert service._timeout_for(explicit) == 42.0
+
+
+def test_provider_transport_failure_carries_error_type() -> None:
+    # Failures must be diagnosable from logs: a timeout, a refused
+    # connection and an HTTP error status are different problems.
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    service = ChatService(
+        provider_base_url="https://example.com/v1",
+        provider_api_key="test-key",
+        provider_model="test-model",
+        report_client=FakeReportClient(),  # type: ignore[arg-type]
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(_ProviderAttemptError) as excinfo:
+        asyncio.run(
+            service._complete_via(
+                service._providers[0], [{"role": "user", "content": "hi"}]
+            )
+        )
+
+    assert excinfo.value.error_type == "ReadTimeout"
+    assert excinfo.value.status_code is None
+
+
 def test_multi_question_messages_are_split() -> None:
     from app.services.chat import _split_questions
 
@@ -564,6 +733,16 @@ def _fallback_transport(
             content = '{"tool":"none","focus":"greeting"}'
         else:
             content = "Hello from fallback."
+        if request.url.path.endswith("/api/chat"):
+            # Native Ollama shape (local fallback provider).
+            return httpx.Response(
+                200,
+                json={
+                    "message": {"content": content},
+                    "prompt_eval_count": 10,
+                    "eval_count": 5,
+                },
+            )
         return httpx.Response(
             200,
             json={

@@ -46,7 +46,12 @@ class Settings(BaseSettings):
     mcp_inventory_url: str | None = None
     mcp_tax_url: str | None = None
     accounting_timeout_seconds: float = Field(default=30.0, gt=0)
-    ai_timeout_seconds: float = Field(default=60.0, gt=0)
+    # Per-completion timeout. Local Ollama prefill of the large intent /
+    # answer prompts can exceed 60s under load, which surfaced as a 502
+    # ("AI chat service unavailable") even though the tool call had
+    # succeeded. 120s lets slow-but-correct local answers finish; fast
+    # providers are unaffected. Override with APP_AI_TIMEOUT_SECONDS.
+    ai_timeout_seconds: float = Field(default=120.0, gt=0)
     # Optional myoms login endpoint (form fields txtUserName/txtUserPassword).
     # Unset in development: dummy dev login below applies (see auth route).
     myoms_login_url: str | None = None

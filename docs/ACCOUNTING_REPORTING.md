@@ -113,6 +113,20 @@ with Ollama: a Hinglish July-2025 sales question returned the exact tool
 total and nothing else. Chat history is kept in the browser sidebar
 (localStorage), per the reference prototype.
 
+Local Ollama details: providers on the Ollama port (11434) use the native
+`/api/chat` endpoint — the OpenAI-compatible endpoint ignores `options`,
+so `num_ctx` stayed at 4096 (truncating the large answer prompts) and the
+model unloaded between questions. The native call sets `num_ctx: 8192`,
+per-step `num_predict` caps (intent 256, answer 512), and
+`keep_alive: 30m`, and local calls are serialized (Ollama serves one
+generation at a time) with a timeout floor of 180s. CPU generation of
+`qwen2.5:7b` is slow (~10 tok/s, several cores at full load), so local
+answers can still take a minute or more and heat the CPU; use OpenRouter
+for interactive work and start Ollama only when needed
+(`systemctl start ollama` / `systemctl stop ollama`). Provider failures
+log `error_type` and `elapsed_ms` so timeouts are distinguishable from
+connection errors in the backend log.
+
 Entry flow (reference parity): **Login → Select Company → Chat/reports
 workspace**, with API Settings reachable from the sidebar (Back on the login
 screen also returns there). Login verifies against myoms when
