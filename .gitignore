@@ -1,0 +1,24 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+
+# JavaScript
+node_modules/
+dist/
+coverage/
+
+# Local runtime data
+postgres-data/
+redis-data/
+exports/
+*.log

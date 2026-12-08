@@ -1,0 +1,155 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?copy .env.example to .env first}
+      POSTGRES_USER: ${POSTGRES_USER:?copy .env.example to .env first}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env first}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [internal]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - redis-data:/data
+    networks: [internal]
+
+  migrate:
+    build:
+      context: ./backend
+    env_file: .env
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [internal]
+
+  backend:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      APP_MCP_FINANCE_URL: http://mcp-finance:8001/mcp
+      APP_MCP_SALES_URL: http://mcp-sales:8001/mcp
+      APP_MCP_PURCHASE_URL: http://mcp-purchase:8001/mcp
+      APP_MCP_INVENTORY_URL: http://mcp-inventory:8001/mcp
+      APP_MCP_TAX_URL: http://mcp-tax:8001/mcp
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks: [internal]
+
+  worker:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    env_file: .env
+    command: ["celery", "-A", "app.worker:celery_app", "worker", "--loglevel=INFO"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks: [internal]
+
+  mcp-finance:
+    build:
+      context: ./mcp-server
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MCP_DOMAIN: finance
+      MCP_PORT: "8001"
+    networks: [internal]
+
+  mcp-sales:
+    build:
+      context: ./mcp-server
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MCP_DOMAIN: sales
+      MCP_PORT: "8001"
+    networks: [internal]
+
+  mcp-purchase:
+    build:
+      context: ./mcp-server
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MCP_DOMAIN: purchase
+      MCP_PORT: "8001"
+    networks: [internal]
+
+  mcp-inventory:
+    build:
+      context: ./mcp-server
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MCP_DOMAIN: inventory
+      MCP_PORT: "8001"
+    networks: [internal]
+
+  mcp-tax:
+    build:
+      context: ./mcp-server
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MCP_DOMAIN: tax
+      MCP_PORT: "8001"
+    networks: [internal]
+
+  frontend:
+    build:
+      context: ./frontend
+    restart: unless-stopped
+    networks: [internal]
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks: [internal]
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  redis-data:

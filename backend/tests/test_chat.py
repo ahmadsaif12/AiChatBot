@@ -1,0 +1,428 @@
+import asyncio
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+from app.services.chat import ChatService, get_chat_service
+from app.services.mcp_reports import AccountSummaryResponse, SalesSummaryResponse
+
+NOW = datetime.now(UTC)
+
+
+class FakeReportClient:
+    def __init__(self) -> None:
+        self.sales_calls: list[dict[str, Any]] = []
+        self.account_calls: list[dict[str, Any]] = []
+
+    async def sales_query(self, **kwargs: Any) -> dict[str, Any]:
+        self.sales_calls.append({"query": kwargs})
+        return {"total_value": 999.0, "row_count": 2, "search": kwargs.get("search")}
+
+    async def account_query(self, **kwargs: Any) -> dict[str, Any]:
+        self.account_calls.append(kwargs)
+        return {"total_debit": 500.0, "row_count": 1, "search": kwargs.get("search")}
+
+    async def trial_balance(self, **kwargs: Any) -> dict[str, Any]:
+        self.account_calls.append({"trial_balance": kwargs})
+        return {
+            "row_count": 3,
+            "ledger_count": 2,
+            "total_debit_balances": 750.0,
+            "total_credit_balances": 500.0,
+            "entries": [],
+        }
+
+    async def account_summary(self, **kwargs: Any) -> AccountSummaryResponse:
+        self.account_calls.append({"summary": kwargs})
+        return AccountSummaryResponse(
+            source="accounting-transactions",
+            calculation_version="accounting-v1",
+            generated_at=NOW,
+            fetched_at=NOW,
+            cached=True,
+            date_from=kwargs.get("date_from"),
+            date_to=kwargs.get("date_to"),
+            source_row_count=3,
+            row_count=3,
+            skipped_rows=0,
+            total_debit=100.0,
+            total_credit=40.0,
+            total_receivables=60.0,
+            total_payables=0.0,
+            totals_by_type=[],
+            totals_by_account_group=[],
+            top_debtors=[],
+            top_creditors=[],
+        )
+
+    async def sales_summary(self, **kwargs: Any) -> SalesSummaryResponse:
+        from datetime import date
+
+        self.sales_calls.append(kwargs)
+        date_from = kwargs.get("date_from")
+        if date_from is None:
+            total, period_end = 240.0, date(2025, 7, 31)
+        elif date_from.month == 7:
+            total, period_end = 140.0, date(2025, 7, 31)
+        elif date_from.month == 6:
+            total, period_end = 100.0, date(2025, 6, 30)
+        else:
+            total, period_end = 0.0, None
+        return SalesSummaryResponse(
+            source="accounting-sales-register",
+            calculation_version="accounting-v1",
+            generated_at=NOW,
+            fetched_at=NOW,
+            cached=True,
+            date_from=date_from,
+            date_to=kwargs.get("date_to"),
+            period_start=date_from,
+            period_end=period_end,
+            source_row_count=3,
+            row_count=3,
+            skipped_rows=0,
+            total_value=total,
+            total_qty=7.0,
+            monthly=[],
+            top_products=[],
+            top_groups=[],
+        )
+
+
+def _provider_transport(
+    intent_content: str, answer_text: str, capture: list | None = None
+) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = request.read()
+        import json
+
+        body = json.loads(payload)
+        if capture is not None:
+            capture.append(body)
+        system = body["messages"][0]["content"]
+        content = intent_content if system.startswith("You extract intent") else answer_text
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    return httpx.MockTransport(handler)
+
+
+def _chat_service(
+    intent: str, answer: str, fake: FakeReportClient, capture: list | None = None
+) -> ChatService:
+    return ChatService(
+        provider_base_url="https://example.com/v1",
+        provider_api_key="test-key",
+        provider_model="test-model",
+        report_client=fake,  # type: ignore[arg-type]
+        transport=_provider_transport(intent, answer, capture),
+    )
+
+
+def test_chat_understands_any_language_and_calls_sales_tool() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"get_sales_summary","date_from":"2025-07-01",'
+        '"date_to":"2025-07-31","top_n":5,"focus":"total sales in July 2025"}',
+        "July 2025 mein total sales NPR 140 thi.",
+        fake,
+    )
+
+    _result = asyncio.run(service.answer("bhai July mein kitna sales hua?"))
+    answer, tool_used = _result.answer, _result.tool_used
+
+    assert tool_used == "get_sales_summary"
+    assert answer == "July 2025 mein total sales NPR 140 thi."
+    assert fake.sales_calls[0]["date_from"].isoformat() == "2025-07-01"
+    assert fake.sales_calls[0]["date_to"].isoformat() == "2025-07-31"
+
+
+def test_chat_compare_uses_latest_data_months_and_backend_difference() -> None:
+    import json
+
+    fake = FakeReportClient()
+    captured: list = []
+    service = _chat_service(
+        '{"tool":"get_sales_summary","compare":true,"date_from":null,'
+        '"date_to":null,"top_n":5,"focus":"compare sales with previous month"}',
+        "July 2025 sales NPR 140 thi, June 2025 se NPR 40 zyada.",
+        fake,
+        capture=captured,
+    )
+
+    _result = asyncio.run(service.answer("Compare sales with the previous month"))
+    answer, tool_used = _result.answer, _result.tool_used
+
+    assert tool_used == "get_sales_summary"
+    assert "40" in answer
+    # latest-period probe, then current month, then previous month
+    assert len(fake.sales_calls) == 3
+    assert fake.sales_calls[0].get("date_from") is None
+    assert fake.sales_calls[1]["date_from"].isoformat() == "2025-07-01"
+    assert fake.sales_calls[2]["date_from"].isoformat() == "2025-06-01"
+    answer_payload = json.loads(captured[-1]["messages"][1]["content"])
+    comparison = answer_payload["tool_result"]["comparison"]
+    assert comparison["current_total"] == 140.0
+    assert comparison["previous_total"] == 100.0
+    assert comparison["difference"] == 40.0
+
+
+def test_chat_specific_product_question_uses_query_tool() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"query_sales_transactions","date_from":"2025-07-01",'
+        '"date_to":"2025-07-31","search":"Plate","top_n":5,'
+        '"focus":"total sales of Plate in July 2025"}',
+        "Plate ka July 2025 mein total NPR 999 tha.",
+        fake,
+    )
+
+    _result = asyncio.run(service.answer("Plate ka July mein kitna sale bhayo?"))
+    answer, tool_used = _result.answer, _result.tool_used
+
+    assert tool_used == "query_sales_transactions"
+    assert "999" in answer
+    query_call = fake.sales_calls[0]["query"]
+    assert query_call["search"] == "Plate"
+    assert query_call["date_from"].isoformat() == "2025-07-01"
+
+
+def test_chat_compare_falls_back_to_latest_data_months_for_future_dates() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"get_sales_summary","compare":true,"date_from":"2026-11-01",'
+        '"date_to":"2026-11-30","top_n":5,"focus":"compare with previous month"}',
+        "July 2025 sales NPR 140 thi, June 2025 se NPR 40 zyada.",
+        fake,
+    )
+
+    _result = asyncio.run(service.answer("Compare sales with the previous month"))
+    _answer, tool_used = _result.answer, _result.tool_used
+
+    assert tool_used == "get_sales_summary"
+    assert fake.sales_calls[1]["date_from"].isoformat() == "2025-07-01"
+    assert fake.sales_calls[2]["date_from"].isoformat() == "2025-06-01"
+
+
+def test_chat_summary_with_search_is_upgraded_to_query_tool() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"get_sales_summary","date_from":"2025-07-01",'
+        '"date_to":"2025-07-31","search":"Plate","top_n":5,'
+        '"focus":"total sales of Plate in July 2025"}',
+        "Plate ka total NPR 999 tha.",
+        fake,
+    )
+
+    _result = asyncio.run(service.answer("Plate ka July mein kitna sale bhayo?"))
+    answer, tool_used = _result.answer, _result.tool_used
+
+    assert tool_used == "query_sales_transactions"
+    assert "999" in answer
+
+
+def test_chat_trial_balance_with_table_presentation() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"get_trial_balance","date_from":null,"date_to":null,'
+        '"presentation":"table","focus":"trial balance"}',
+        "Trial balance mil gaya.",
+        fake,
+    )
+
+    _result = asyncio.run(service.answer("trial balance table me dikhao"))
+
+    assert _result.tool_used == "get_trial_balance"
+    assert _result.presentation == "table"
+    assert _result.data is not None
+    assert _result.data["total_debit_balances"] == 750.0
+    assert any("trial_balance" in call for call in fake.account_calls)
+
+
+def test_chat_named_ledger_falls_back_to_query_tool() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"none","date_from":null,"date_to":null,"top_n":5,"focus":"ledger"}',
+        "Ledger mil gaya.",
+        fake,
+    )
+
+    _result = asyncio.run(service.answer("make me a ledger of Gopal Raj Khaniya - Admin Staff"))
+    _answer, tool_used = _result.answer, _result.tool_used
+
+    assert tool_used == "query_account_transactions"
+    assert fake.account_calls[0]["search"] == "Gopal Raj Khaniya - Admin Staff"
+
+
+def test_chat_data_question_falls_back_to_both_summaries() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"none","date_from":null,"date_to":null,"top_n":5,"focus":"sales and receivables"}',
+        "Total sales aur receivables mil gaye.",
+        fake,
+    )
+
+    _result = asyncio.run(service.answer("total sales aur receivables batao"))
+    _answer, tool_used = _result.answer, _result.tool_used
+
+    assert tool_used == "summaries"
+    assert fake.sales_calls  # sales summary was consulted
+    assert any("summary" in call for call in fake.account_calls)
+
+
+def test_chat_greeting_uses_no_tool() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"none","date_from":null,"date_to":null,"top_n":5,"focus":"greeting"}',
+        "Namaste! Kya janna chahte hain?",
+        fake,
+    )
+
+    _result = asyncio.run(service.answer("hello, namaste"))
+    answer, tool_used = _result.answer, _result.tool_used
+
+    assert tool_used is None
+    assert answer.startswith("Namaste")
+    assert fake.sales_calls == []
+
+
+def test_chat_malformed_intent_falls_back_without_tool() -> None:
+    fake = FakeReportClient()
+    service = _chat_service("not json at all", "Samajh nahi aaya, dobara puchein.", fake)
+
+    _result = asyncio.run(service.answer("kuch batao"))
+    answer, tool_used = _result.answer, _result.tool_used
+
+    assert tool_used is None
+    assert answer == "Samajh nahi aaya, dobara puchein."
+    assert fake.sales_calls == []
+
+
+def test_chat_endpoint_returns_answer_and_validation() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"get_sales_summary","date_from":null,"date_to":null,'
+        '"top_n":5,"focus":"total sales"}',
+        "Total sales NPR 140 hai.",
+        fake,
+    )
+    app = create_app()
+    app.dependency_overrides[get_chat_service] = lambda: service
+
+    with TestClient(app) as client:
+        response = client.post("/api/v1/chat", json={"message": "total sales batao"})
+        assert response.status_code == 200
+        assert response.json()["answer"] == "Total sales NPR 140 hai."
+        assert response.json()["tool_used"] == "get_sales_summary"
+
+        empty = client.post("/api/v1/chat", json={"message": "   "})
+        assert empty.status_code == 422
+
+        follow_up = client.post(
+            "/api/v1/chat",
+            json={
+                "message": "only cash sales",
+                "history": [{"role": "user", "content": "show sales"}],
+            },
+        )
+        assert follow_up.status_code == 200
+
+        invalid_history = client.post(
+            "/api/v1/chat",
+            json={"message": "hi", "history": [{"role": "system", "content": "x"}]},
+        )
+        assert invalid_history.status_code == 422
+
+        invalid_source = client.post("/api/v1/chat", json={"message": "hi", "source": "bogus"})
+        assert invalid_source.status_code == 422
+
+
+def test_follow_up_history_is_included_in_intent_prompt() -> None:
+    from app.services.chat import ChatTurn
+
+    fake = FakeReportClient()
+    captured: list = []
+    service = _chat_service(
+        '{"tool":"get_sales_summary","date_from":null,"date_to":null,'
+        '"top_n":5,"presentation":"pie","focus":"sales as pie chart"}',
+        "Here is the pie chart.",
+        fake,
+        capture=captured,
+    )
+
+    asyncio.run(
+        service.answer(
+            "now show it as a pie chart",
+            history=[
+                ChatTurn(role="user", content="Show the monthly sales register"),
+                ChatTurn(role="assistant", content="Here is the monthly sales register"),
+            ],
+        )
+    )
+
+    intent_system = captured[0]["messages"][0]["content"]
+    assert "User: Show the monthly sales register" in intent_system
+    assert "Assistant: Here is the monthly sales register" in intent_system
+
+
+def test_chat_trial_balance_of_named_ledger_routes_to_query_tool() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"get_trial_balance","date_from":null,"date_to":null,'
+        '"top_n":5,"focus":"trial balance of Ajanta Lights"}',
+        "Ajanta Lights ka trial balance.",
+        fake,
+    )
+
+    _result = asyncio.run(
+        service.answer("show trial balance of Ajanta Lights and Electric Center - Biratnagar")
+    )
+
+    assert _result.tool_used == "query_account_transactions"
+    assert fake.account_calls[0]["search"] == "Ajanta Lights and Electric Center - Biratnagar"
+
+
+def test_chat_source_mode_blocks_tools_from_the_other_api() -> None:
+    fake = FakeReportClient()
+    service = _chat_service(
+        '{"tool":"get_sales_summary","date_from":null,"date_to":null,'
+        '"top_n":5,"focus":"total sales"}',
+        "Sales data is not available in the configured API.",
+        fake,
+    )
+
+    blocked = asyncio.run(service.answer("show total sales", source="finance"))
+    assert blocked.tool_used is None
+    assert fake.sales_calls == []
+
+    allowed = asyncio.run(service.answer("show total sales", source="sales"))
+    assert allowed.tool_used == "get_sales_summary"
+    assert fake.sales_calls
+
+
+def test_history_transcript_is_limited_and_truncated() -> None:
+    from app.services.chat import ChatTurn, _history_transcript
+
+    history = [ChatTurn(role="user", content=f"question {index}") for index in range(10)]
+    lines = _history_transcript(history).splitlines()
+
+    assert len(lines) == 6
+    assert lines[0] == "User: question 4"
+    assert "question 0" not in "\n".join(lines)
+
+    long = _history_transcript([ChatTurn(role="assistant", content="x" * 2000)])
+    assert long.endswith("…")
+    assert len(long) < 700
+
+
+def test_login_accepts_dummy_dev_credentials() -> None:
+    with TestClient(create_app()) as client:
+        ok = client.post("/api/v1/auth/login", json={"username": "admin", "password": "admin123"})
+        wrong = client.post("/api/v1/auth/login", json={"username": "admin", "password": "wrong"})
+
+    assert ok.status_code == 200
+    assert ok.json()["mode"] == "development"
+    assert ok.json()["success"] is True
+    assert wrong.status_code == 401
